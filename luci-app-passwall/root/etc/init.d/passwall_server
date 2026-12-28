@@ -1,0 +1,60 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+
+boot_func() {
+	config_load passwall_server
+	config_get start_delay global start_delay 90
+	case "$start_delay" in
+		''|*[!0-9]*) start_delay=90 ;;
+		*) [ "$start_delay" -le 600 ] 2>/dev/null || start_delay=90 ;;
+	esac
+	[ "$start_delay" -gt 0 ] && sleep "$start_delay"
+	restart
+}
+
+boot() {
+	boot_func >/dev/null 2>&1 &
+}
+
+run_locked() {
+	local action enabled
+	mkdir -p /var/lock || return 1
+	{
+		case "$1" in
+			start) flock -xn 9 || return 0 ;;
+			stop) flock -x 9 || return 1 ;;
+			restart)
+				flock -xn 9 || {
+					config_load passwall_server
+					config_get_bool enabled global enable 0
+					[ "$enabled" = "1" ] && return 0
+					flock -x 9 || return 1
+				}
+				set -- stop start
+			;;
+		esac
+		for action in "$@"; do
+			# Do not pass the lock to background server processes.
+			lua /usr/lib/lua/luci/passwall/server_app.lua "$action" 9>&- || return $?
+		done
+	} 9>/var/lock/passwall_server.lock
+}
+
+start() {
+	run_locked start
+}
+
+stop() {
+	run_locked stop
+}
+
+restart() {
+	run_locked restart
+}
+
+reload() {
+	echo "Warning: This service does not support configuration reloading"
+	echo "Performing full restart instead..."
+	restart
+}

@@ -1,0 +1,13 @@
+{
+  "sources": {
+    "honk":               { "repo": "https://github.com/daeuniverse/openwrt-packages.git", "only": ["honk"] },
+    "luci-app-socat":     { "repo": "https://github.com/chenmozhijin/luci-app-socat.git" },
+    "luci-theme-7dollar": { "repo": "https://github.com/itsmaiGe/luci-theme-7dollar.git" },
+    "quickfile":          { "repo": "https://github.com/sbwml/luci-app-quickfile.git" },
+    "openappfilter":      { "repo": "https://github.com/destan19/OpenAppFilter.git" },
+    "openclash":          { "repo": "https://github.com/vernesong/OpenClash.git" },
+    "passwall":           { "repo": "https://github.com/Openwrt-Passwall/openwrt-passwall.git" },
+    "passwall-deps":      { "repo": "https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git", "only": ["xray-core", "sing-box"] },
+    "cups":               { "repo": "https://github.com/marchmin/OpenWrt_OpenPrinting_cups.git" }
+  }
+}
