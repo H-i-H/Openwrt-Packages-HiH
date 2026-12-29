@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+START=99
+
+apply() {
+. /lib/functions.sh
+local cc qd
+config_load tcpbbr
+config_get cc settings congestion_control "bbr"
+config_get qd settings default_qdisc ""
+[ -n "$cc" ] && sysctl -w "net.ipv4.tcp_congestion_control=$cc" >/dev/null 2>&1
+[ -n "$qd" ] && sysctl -w "net.core.default_qdisc=$qd" >/dev/null 2>&1
+}
+
+start() { apply; }
+restart() { apply; }
+stop() { :; }

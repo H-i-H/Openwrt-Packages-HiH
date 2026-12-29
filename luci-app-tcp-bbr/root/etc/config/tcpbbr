@@ -1,0 +1,3 @@
+config settings 'settings'
+option congestion_control 'bbr'
+option default_qdisc ''
