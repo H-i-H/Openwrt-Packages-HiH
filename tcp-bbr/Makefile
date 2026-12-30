@@ -5,8 +5,15 @@ PKG_VERSION:=1.0.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_MAINTAINER:=H-i-H
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 
 include $(INCLUDE_DIR)/package.mk
+
+define Build/Prepare
+endef
+
+define Build/Compile
+endef
 
 define Package/tcp-bbr
   SECTION:=net
@@ -25,8 +32,8 @@ define Package/tcp-bbr/conffiles
 endef
 
 define Package/tcp-bbr/install
-$(INSTALL_DIR) $(1)/etc/sysctl.d
-$(INSTALL_DATA) ./files/99-tcp-congestion.conf $(1)/etc/sysctl.d/99-tcp-congestion.conf
+	$(INSTALL_DIR) $(1)/etc/sysctl.d
+	$(INSTALL_DATA) ./files/99-tcp-congestion.conf $(1)/etc/sysctl.d/99-tcp-congestion.conf
 endef
 
 $(eval $(call BuildPackage,tcp-bbr))

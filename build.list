@@ -1,0 +1,18 @@
+# 每行一项，为仓库根目录下的软件包目录名；# 开头为注释
+# 内核模块（kmod-tcp-bbr）来自 OpenWrt 官方核心，非本仓库目录，单独列出
+tcp-bbr
+luci-app-tcp-bbr
+luci-app-socat
+luci-theme-7dollar
+quickfile
+luci-app-quickfile
+oaf
+open-app-filter
+luci-app-oaf
+luci-app-openclash
+luci-app-passwall
+xray-core
+sing-box
+cups
+honk
+kmod-tcp-bbr
