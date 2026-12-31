@@ -165,13 +165,23 @@ done
 # ---------- 6. 收集构建产物 ----------
 rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR"
 echo "==> 正在收集产物"
-while IFS= read -r d; do
-  [ -z "$d" ] && continue
+# 仅收集两类：hih feed 目录（普通包/LuCI 包/翻译包）与本仓库的内核模块
+# 注意：不得扫描 bin/packages/x86_64/packages 等官方源目录，否则会混入无关产物
+if [ -d "bin/packages/${ARCH:-x86_64}/hih" ]; then
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     cp -f "$f" "$OUT_DIR/" && echo "    + $(basename "$f")"
-  done < <(find "$d" -maxdepth 1 -type f -name "*.apk" 2>/dev/null)
-done < <(find bin -type d -name hih 2>/dev/null)
+  done < <(find "bin/packages/${ARCH:-x86_64}/hih" -maxdepth 1 -type f -name "*.apk" 2>/dev/null)
+fi
+# 内核模块：位于 bin/targets/<board>/<subtarget>/packages/，仅取本仓库产出的 kmod
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  b="$(basename "$f")"
+  case "$b" in
+    kmod-oaf-*|kmod-tcp-bbr-*) cp -f "$f" "$OUT_DIR/" && echo "    + $b" ;;
+  esac
+done < <(find "bin/targets" -type f -name "*.apk" 2>/dev/null)
+# 兜底：按软件包名在整个 bin 下查找
 for n in $NAMES; do
   while IFS= read -r f; do
     [ -z "$f" ] && continue
