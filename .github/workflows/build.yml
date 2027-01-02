@@ -166,15 +166,59 @@ jobs:
           ls sdk | head -5
           df -h / | tail -1
 
+      - name: 准备需要上游源码的包
+        run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE/packages"
+          pkgs="${{ needs.plan.outputs.packages }}"
+          echo "待编译包：${pkgs}"
+
+          # honk 的源码不入库（.gitignore 排除），需从上游克隆
+          case " $pkgs " in
+            *" honk "*)
+              echo "==== 克隆 honk 上游源码 ===="
+              if [ ! -d honk/src/.git ]; then
+                rm -rf honk/src
+                git clone --depth 1 --branch v0.1.0-beta.8 \
+                  https://github.com/daeuniverse/honk honk/src || \
+                git clone --depth 1 \
+                  https://github.com/daeuniverse/honk honk/src
+              fi
+              ls honk/src | head -5
+              echo "honk 源码已就绪：$(du -sh honk/src | cut -f1)"
+              ;;
+          esac
+
+          # 移除 CI 不需要的忽略规则，避免 feeds 看不到包
+          if [ -f .gitignore.ci ]; then
+            rm -f .gitignore.ci
+          fi
+          echo "==== 可识别的包 ===="
+          for d in */; do
+            [ -f "$d/Makefile" ] && echo "  ${d%/}"
+          done
+
       - name: 配置 feed
         run: |
+          set -uo pipefail
           cd "$GITHUB_WORKSPACE/sdk"
           # hih feed 指向本仓库
           grep -q "src-link hih" feeds.conf.default 2>/dev/null || \
             echo "src-link hih ../packages" >> feeds.conf.default
-          ./scripts/feeds update hih 2>&1 | tail -2
-          ./scripts/feeds install -a -p hih 2>&1 | tail -2
-          ./scripts/feeds install -a 2>&1 | tail -2
+          echo "==== feeds.conf.default 中 hih 相关 ===="
+          grep hih feeds.conf.default
+
+          echo "==== feeds update hih ===="
+          ./scripts/feeds update hih 2>&1 | tail -5 || echo "!! update hih 失败"
+
+          echo "==== feeds install hih ===="
+          ./scripts/feeds install -a -p hih 2>&1 | tail -5 || echo "!! install hih 失败"
+
+          ./scripts/feeds install -a 2>&1 | tail -3 || true
+
+          echo "==== 确认包是否被识别 ===="
+          ls -la package/feeds/hih/ 2>/dev/null | head -20 || echo "!! package/feeds/hih 不存在"
+          ls -la package/feeds/hih/honk 2>/dev/null | head -5 || echo "!! honk 未被识别"
 
       - name: 生成配置
         run: |
