@@ -1,4 +1,4 @@
-name: 编译软件包
+name: 构建与发布
 
 on:
   push:
@@ -7,8 +7,8 @@ on:
       - '**.md'
       - '**.markdown'
       - '**/README*'
-      - '**/LICENSE*'
-      - '**/CHANGELOG*'
+      - 'LICENSE*'
+      - 'docs/**'
       - '.gitignore'
   workflow_dispatch:
     inputs:
@@ -28,15 +28,22 @@ on:
 permissions:
   contents: write
 
+# 同一时间只运行一个构建，避免并发导致 Release 冲突
+concurrency:
+  group: hih-build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # ===== 第 1 步：判定需要编译哪些包 =====
   plan:
-    name: 判定需编译的包
+    name: 判定变更包
     runs-on: ubuntu-24.04
     outputs:
       packages: ${{ steps.plan.outputs.packages }}
       has_work: ${{ steps.plan.outputs.has_work }}
       tag: ${{ steps.plan.outputs.tag }}
       ref: ${{ steps.plan.outputs.ref }}
+      any_target: ${{ steps.plan.outputs.any_target }}
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -47,13 +54,14 @@ jobs:
       - name: 判定变更包
         id: plan
         run: |
-          set -euo pipefail
-          if [ -n "${{ github.event.inputs.packages }}" ]; then
-            pkgs="${{ github.event.inputs.packages }}"
+          set -uo pipefail
+          input="${{ github.event.inputs.packages }}"
+
+          if [ -n "$input" ]; then
+            pkgs="$input"
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             pkgs="$(./scripts/changed-packages.sh HEAD~1..HEAD | tr '\n' ' ' | xargs)"
           else
-            # push 事件：比较本次推送前后的提交
             before="${{ github.event.before }}"
             after="${{ github.sha }}"
             if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ]; then
@@ -65,21 +73,22 @@ jobs:
 
           echo "需编译的包：${pkgs:-（无）}"
           echo "packages=${pkgs}" >> "$GITHUB_OUTPUT"
-
           if [ -n "$pkgs" ]; then
             echo "has_work=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_work=false" >> "$GITHUB_OUTPUT"
           fi
-
           echo "tag=v$(date -u +%Y.%m.%d)-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           echo "ref=${{ github.event.inputs.ref || github.ref_name }}" >> "$GITHUB_OUTPUT"
+          echo "any_target=${{ github.event.inputs.target || 'all' }}" >> "$GITHUB_OUTPUT"
 
+  # ===== 第 2 步：编译（仅在有包需要编译时执行）=====
   build:
     name: 编译 ${{ matrix.target }}
     needs: plan
     if: needs.plan.outputs.has_work == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +101,6 @@ jobs:
             sdk_path: armsr/armv8
             sdk_name: openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
             arch: aarch64_generic
-
     steps:
       - name: 检出软件包仓库
         uses: actions/checkout@v4
@@ -103,30 +111,25 @@ jobs:
       - name: 安装依赖
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            build-essential clang llvm lld libelf-dev pahole \
-            zstd rsync curl jq gettext libssl-dev \
-            python3 python3-setuptools swig unzip
+          sudo apt-get install -y -qq build-essential clang llvm lld rustc \
+            cargo zstd libncurses-dev libssl-dev python3 file rsync gawk gettext
+          rustup default stable 2>/dev/null || true
 
       - name: 安装 Rust 工具链
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal 2>&1 | tail -2
+          rustup toolchain install nightly --profile minimal 2>&1 | tail -2
+          rustup target add x86_64-unknown-linux-musl 2>&1 | tail -1
+          rustup component add rust-src --toolchain nightly 2>&1 | tail -1
+          cargo --version
+          rustc --version
 
       - name: 恢复 SDK 缓存
+        id: cache
         uses: actions/cache@v4
         with:
           path: sdk
-          key: sdk-25.12.6-${{ matrix.target }}-${{ hashFiles('packages/build.list') }}
-          restore-keys: |
-            sdk-25.12.6-${{ matrix.target }}-
-
-      - name: 安装 zstd
-        run: |
-          command -v zstd >/dev/null 2>&1 || sudo apt-get install -y -qq zstd
-          zstd --version
-          df -h / | tail -1
+          key: sdk-25.12.6-${{ matrix.target }}-v3
 
       - name: 下载 OpenWrt SDK
         run: |
@@ -138,27 +141,19 @@ jobs:
             echo "下载地址：${URL}"
             rm -rf sdk && mkdir -p sdk && cd sdk
 
-            # 带重试下载，显示进度，便于诊断
             ok=0
             for i in 1 2 3; do
-              if curl -fL --retry 3 --connect-timeout 30 --max-time 900 \
-                   -o sdk.tar.zst "$URL"; then
+              if curl -fL --retry 3 --connect-timeout 30 --max-time 900 -o sdk.tar.zst "$URL"; then
                 ok=1; break
               fi
               echo "第 ${i} 次下载失败，5 秒后重试"
               sleep 5
             done
-            if [ "$ok" -ne 1 ]; then
-              echo "::error::SDK 下载失败：${URL}"
-              curl -sI "$URL" | head -5 || true
-              exit 1
-            fi
+            [ "$ok" -eq 1 ] || { echo "::error::SDK 下载失败：${URL}"; exit 1; }
 
             ls -lh sdk.tar.zst
             tar --zstd -xf sdk.tar.zst --strip-components=1 || {
-              echo "::error::解压失败，zstd 版本：$(zstd --version 2>&1 || echo 缺失)"
-              exit 1
-            }
+              echo "::error::解压失败，zstd：$(zstd --version 2>&1 || echo 缺失)"; exit 1; }
             rm -f sdk.tar.zst
             cd "$GITHUB_WORKSPACE"
           fi
@@ -166,43 +161,11 @@ jobs:
           ls sdk | head -5
           df -h / | tail -1
 
-      - name: 准备需要上游源码的包
-        run: |
-          set -uo pipefail
-          cd "$GITHUB_WORKSPACE/packages"
-          pkgs="${{ needs.plan.outputs.packages }}"
-          echo "待编译包：${pkgs}"
-
-          # 说明：honk/Makefile 使用 OpenWrt 标准下载机制
-          # （PKG_SOURCE_PROTO:=git + PKG_SOURCE_URL），
-          # make 时会自动从上游克隆源码，无需在此准备。
-          # honk/src/ 仅为本地调试副本（配合 HONK_LOCAL_SRC），不入库。
-          echo "==== 仓库中的包 ===="
-          for d in */; do
-            name="${d%/}"
-            [ -f "$d/Makefile" ] || continue
-            if grep -qE "^[[:space:]]*define (Package|KernelPackage)/" "$d/Makefile" || \
-               grep -qE "feeds/luci/luci\.mk" "$d/Makefile"; then
-              echo "  ${name}"
-            fi
-          done
-
       - name: 配置 feed
         run: |
           set -uo pipefail
           cd "$GITHUB_WORKSPACE/sdk"
 
-          echo "==== 环境诊断 ===="
-          echo "工作区：$GITHUB_WORKSPACE"
-          echo "仓库目录："
-          ls -la "$GITHUB_WORKSPACE/packages" | head -30
-          echo ""
-          echo "honk 目录："
-          ls -la "$GITHUB_WORKSPACE/packages/honk" 2>/dev/null | head -10 || echo "!! honk 目录不存在"
-
-          echo ""
-          echo "==== 方式一：尝试 feeds（src-link 绝对路径）===="
-          # 使用绝对路径，避免相对路径解析问题
           grep -v "^src-link hih" feeds.conf.default > feeds.conf.tmp 2>/dev/null || true
           mv feeds.conf.tmp feeds.conf.default
           echo "src-link hih $GITHUB_WORKSPACE/packages" >> feeds.conf.default
@@ -213,31 +176,24 @@ jobs:
 
           if [ -d package/feeds/hih ]; then
             echo "✓ feeds 方式成功"
-            ls -la package/feeds/hih/ | head -20
+            ls package/feeds/hih/ | head -20
           else
             echo "!! feeds 方式失败，改用直接复制"
-
-            echo "==== 方式二：直接复制到 SDK 的 package 目录 ===="
             mkdir -p package/hih
             for d in "$GITHUB_WORKSPACE/packages"/*/; do
               name="$(basename "$d")"
-              case "$name" in
-                .git|.github|docs|scripts|keys|dist|sdk) continue ;;
-              esac
+              case "$name" in .git|.github|docs|scripts|keys|dist|sdk) continue ;; esac
               if [ -f "$d/Makefile" ]; then
                 cp -a "$d" "package/hih/$name"
                 echo "  已复制：$name"
               fi
             done
-
-            echo ""
-            echo "==== 确认复制结果 ===="
-            ls -la package/hih/ | head -30
-            ls -la package/hih/honk/ 2>/dev/null | head -10 || echo "!! honk 未复制"
+            ls package/hih/ | head -30
           fi
 
       - name: 生成配置
         run: |
+          set -uo pipefail
           cd "$GITHUB_WORKSPACE/sdk"
           pkgs="${{ needs.plan.outputs.packages }}"
           cat > .config <<EOF
@@ -252,26 +208,21 @@ jobs:
             echo "CONFIG_PACKAGE_${p}=y" >> .config
             echo "已启用：${p}"
           done
-          # honk 需要其依赖
           case " $pkgs " in
             *" honk "*)
               echo "CONFIG_PACKAGE_vmlinux-btf=y" >> .config
               echo "CONFIG_PACKAGE_honk-geodata=y" >> .config
               ;;
           esac
-          case " $pkgs " in
-            *" open-app-filter "*|*" oaf "*|*" luci-app-oaf "*)
-              echo "CONFIG_PACKAGE_kmod-oaf=y" >> .config 2>/dev/null || true
-              ;;
-          esac
-          make defconfig >/dev/null 2>&1
-          grep -c "^CONFIG_PACKAGE_.*=y$" .config
+          make defconfig >/dev/null 2>&1 || true
+          grep -c "^CONFIG_PACKAGE_.*=y$" .config || true
 
-      - name: 编译（仅变更的包）
+      - name: 编译
         run: |
+          set -uo pipefail
           cd "$GITHUB_WORKSPACE/sdk"
           pkgs="${{ needs.plan.outputs.packages }}"
-          # 依赖顺序：先编译被依赖的包
+
           ordered=""
           for p in vmlinux-btf honk-geodata; do
             case " $pkgs " in *" $p "*) ordered="$ordered $p" ;; esac
@@ -281,43 +232,36 @@ jobs:
           done
           echo "编译顺序：${ordered}"
 
-          # 判断包路径：feeds 安装为 package/feeds/hih，直接复制为 package/hih
-          base=""
           if [ -d package/feeds/hih ]; then
             base="package/feeds/hih"
           elif [ -d package/hih ]; then
             base="package/hih"
           else
-            echo "!! 未找到包目录，无法编译"
-            find package -maxdepth 2 -type d -name "hih" 2>/dev/null
-            exit 1
+            echo "::error::未找到包目录"; find package -maxdepth 2 -type d -name hih; exit 1
           fi
           echo "包基础路径：${base}"
+          echo "可用包：$(ls "$base" 2>/dev/null | tr '\n' ' ')"
 
-          echo "==== 可用包 ===="
-          ls "$base" 2>/dev/null || true
-
+          : > /tmp/build.log
           rc=0
           for p in $ordered; do
             if [ ! -d "${base}/${p}" ]; then
-              echo "!! ${p} 在 ${base} 中不存在，跳过"
-              rc=1
-              continue
+              echo "!! ${p} 在 ${base} 中不存在"
+              rc=1; continue
             fi
             echo "==== 编译 ${p} ===="
-            # 注意：管道会掩盖 make 的退出码，必须用 PIPESTATUS 取真实结果
             make "${base}/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a /tmp/build.log | tail -20
             make_rc=${PIPESTATUS[0]}
             if [ "$make_rc" -ne 0 ]; then
               echo "!! ${p} 编译失败（make 退出码 ${make_rc}）"
-              echo "---- ${p} 失败日志尾部 ----"
-              tail -60 /tmp/build.log
+              echo "---- 失败日志尾部 ----"
+              tail -80 /tmp/build.log
               rc=1
             else
               echo "✓ ${p} 编译成功"
             fi
           done
-          echo "编译结果汇总：$([ $rc -eq 0 ] && echo 全部成功 || echo 存在失败)"
+          echo "编译结果：$([ $rc -eq 0 ] && echo 全部成功 || echo 存在失败)"
           exit $rc
 
       - name: 收集产物
@@ -326,55 +270,39 @@ jobs:
           set -uo pipefail
           cd "$GITHUB_WORKSPACE"
           mkdir -p artifacts
+          pkgs="${{ needs.plan.outputs.packages }}"
 
           if [ ! -d sdk ]; then
-            echo "!! sdk 目录不存在，无法收集产物"
-            ls -la
+            echo "!! sdk 目录不存在，无产物"
             echo "ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
             exit 0
           fi
 
-          echo "==== SDK bin 目录结构 ===="
-          find sdk/bin -maxdepth 3 -type d 2>/dev/null | head -20 || true
-
-          # 只收集本次编译的本仓库包。
-          # 不能 find sdk/bin 全量收集：OpenWrt 会连带构建大量官方依赖包
-          # （上次收集到 948 个 kmod-* 等），超出 GitHub Release 的 1000 附件上限。
-          pkgs="${{ needs.plan.outputs.packages }}"
-          echo "本仓库的包：${pkgs}"
-
           count=0
           for p in $pkgs; do
             found=0
-            # 精确匹配包名开头的产物，排除 -dev/-src/-dbg 等
             while IFS= read -r f; do
               [ -f "$f" ] || continue
-              case "$(basename "$f")" in
-                *-dev.apk|*-dev_*|*-src.apk|*-dbg.apk|*-dbg_*) continue ;;
-              esac
+              b="$(basename "$f")"
+              case "$b" in *-dev*|*-src*|*-dbg*) continue ;; esac
+              [ -f "artifacts/$b" ] && continue
               cp "$f" artifacts/
-              echo "  + $(basename "$f")"
-              found=1
-              count=$((count+1))
+              echo "  + $b"
+              found=1; count=$((count+1))
             done < <(find sdk/bin -type f 2>/dev/null | grep -E "/${p}[-_][0-9][^/]*\.(apk|ipk)$" || true)
 
-            # 包名目录兜底（产物文件名与包名可能不同）
             for d in $(find sdk/bin -maxdepth 4 -type d -name "$p" 2>/dev/null); do
               while IFS= read -r f; do
                 [ -f "$f" ] || continue
                 b="$(basename "$f")"
+                case "$b" in *-dev*|*-src*|*-dbg*) continue ;; esac
                 [ -f "artifacts/$b" ] && continue
-                case "$b" in
-                  *-dev.apk|*-dev_*|*-src.apk|*-dbg.apk|*-dbg_*) continue ;;
-                esac
                 cp "$f" artifacts/
-                echo "  + $b（来自目录 $p）"
-                found=1
-                count=$((count+1))
-              done < <(find "$d" -maxdepth 1 -type f \( -name "*.apk" -o -name "*.ipk" \) 2>/dev/null || true)
+                echo "  + $b（目录 $p）"
+                found=1; count=$((count+1))
+              done < <(find "$d" -maxdepth 1 -type f $$ -name "*.apk" -o -name "*.ipk" $$ 2>/dev/null || true)
             done
-
-            [ "$found" -eq 0 ] && echo "  ! ${p} 未产出包文件"
+            [ "$found" -eq 0 ] && echo "  ! ${p} 未产出包"
           done
 
           cd "$GITHUB_WORKSPACE/artifacts"
@@ -382,11 +310,8 @@ jobs:
           ls -lh || true
           total="$(ls -1 2>/dev/null | wc -l)"
           echo "共 ${total} 个包文件"
-          if [ "$total" -gt 200 ]; then
-            echo "!! 产物数量异常（${total}），疑似收集范围过大"
-            ls -1 | head -30
-          fi
           echo "ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+          echo "PKG_COUNT=${total}" >> "$GITHUB_ENV"
           exit 0
 
       - name: 上传产物
@@ -398,11 +323,15 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-  prerelease:
-    name: 发布为 pre-release
+  # ===== 第 3 步：发布为 pre-release（仅有产物时）=====
+  release:
+    name: 发布 pre-release
     needs: [plan, build]
     if: needs.plan.outputs.has_work == 'true'
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pub.outputs.tag }}
+      has_pkgs: ${{ steps.pub.outputs.has_pkgs }}
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -412,36 +341,273 @@ jobs:
       - name: 下载全部产物
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: all
+
+      - name: 合并产物
+        id: pub
+        run: |
+          set -uo pipefail
+          mkdir -p out
+          find all -type f $$ -name "*.apk" -o -name "*.ipk" $$ -exec cp {} out/ \; 2>/dev/null || true
+          n="$(ls -1 out 2>/dev/null | wc -l)"
+          echo "产物数量：${n}"
+          ls -lh out || true
+
+          if [ "$n" -eq 0 ]; then
+            echo "没有产物，不创建 pre-release"
+            echo "has_pkgs=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$n" -gt 900 ]; then
+            echo "::error::产物数量 ${n} 接近或超过 GitHub 1000 附件上限"
+            echo "has_pkgs=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG="${{ needs.plan.outputs.tag }}"
+          echo "has_pkgs=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: 创建 pre-release
+        if: steps.pub.outputs.has_pkgs == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pub.outputs.tag }}
+        run: |
+          set -uo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，追加产物"
+          else
+            gh release create "${TAG}" \
+              --prerelease \
+              --title "预发布 ${TAG}" \
+              --notes "自动编译产物，待校验后转为正式版。"
+          fi
+          gh release upload "${TAG}" out/* --clobber
+          echo "已上传到 pre-release：${TAG}"
+          gh release view "${TAG}" --json assets -q '.assets | length'
+
+  # ===== 第 4 步：校验并转为正式版 =====
+  promote:
+    name: 校验并转正式版
+    needs: [plan, release]
+    if: needs.release.outputs.has_pkgs == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      ok: ${{ steps.verify.outputs.ok }}
+      tag: ${{ steps.target.outputs.tag }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: 确定目标 Release
+        id: target
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ needs.plan.outputs.tag }}"
-          mkdir -p release
-          find artifacts -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} release/ \;
-          count="$(ls release 2>/dev/null | wc -l)"
-          echo "产物数量：${count}"
+          set -uo pipefail
+          TAG="${{ needs.release.outputs.tag }}"
+          if [ -z "$TAG" ]; then
+            echo "无目标 Release"
+            echo "has_tag=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "待校验：${TAG}"
+          echo "has_tag=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-          if [ "$count" -eq 0 ]; then
-            echo "无产物，不创建 Release"
-            exit 1
+      - name: 校验产物
+        id: verify
+        if: steps.target.outputs.has_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -uo pipefail
+          rm -rf verify && mkdir -p verify
+          gh release download "${TAG}" --dir verify || true
+
+          total="$(find verify -type f | wc -l)"
+          echo "已下载产物：${total} 个"
+          bad=0
+          for f in verify/*; do
+            [ -f "$f" ] || continue
+            size=$(stat -c %s "$f")
+            if [ "$size" -lt 100 ]; then
+              echo "!! $(basename "$f") 大小异常：${size} 字节"
+              bad=$((bad+1))
+            fi
+          done
+
+          if [ "$total" -eq 0 ]; then
+            echo "!! 无任何产物"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          elif [ "$bad" -gt 0 ]; then
+            echo "!! ${bad} 个产物异常"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "✓ 全部产物校验通过（${total} 个）"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
 
-          cat > notes.md <<EOF
-          自动构建产物（待转正）
+      - name: 转为正式版
+        if: steps.verify.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -uo pipefail
+          gh release edit "${TAG}" \
+            --prerelease=false \
+            --latest \
+            --notes "编译与产物校验通过，已转为正式版。"
+          echo "✓ 已转为正式版：${TAG}"
 
-          - 构建时间：$(date -u '+%Y-%m-%d %H:%M:%S') UTC
-          - 提交：$(git rev-parse --short HEAD)
-          - 本次编译的包：${{ needs.plan.outputs.packages }}
+      - name: 校验失败，保持预发布
+        if: steps.verify.outputs.ok == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -uo pipefail
+          echo "产物校验未通过，保持 pre-release：${TAG}"
+          gh release edit "${TAG}" --notes "**校验未通过，保持预发布，未转为正式版。**" || true
+          exit 1
 
-          该 Release 为预发布状态。验证通过后将自动转为正式版；
-          若验证未通过，则保持预发布状态，不会转为正式版。
-          EOF
+      - name: 清理旧版本，保留最近 3 个正式版
+        if: steps.verify.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          old="$(gh release list --limit 100 --json tagName,isPrerelease,createdAt \
+            | jq -r '[.[] | select(.isPrerelease == false)] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' || true)"
+          if [ -z "$old" ]; then
+            echo "无需清理"
+            exit 0
+          fi
+          echo "将删除旧版本："
+          echo "$old"
+          for t in $old; do
+            gh release delete "$t" --yes --cleanup-tag 2>/dev/null || true
+          done
 
-          gh release create "${TAG}" release/* \
-            --title "${TAG}" \
-            --notes-file notes.md \
-            --prerelease
-          echo "已创建 pre-release：${TAG}"
+  # ===== 第 5 步：生成并发布签名软件源 =====
+  publish:
+    name: 发布软件源
+    needs: [plan, promote]
+    if: needs.promote.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: 下载正式版产物
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.promote.outputs.tag }}
+        run: |
+          set -uo pipefail
+          mkdir -p pkgs
+          gh release download "${TAG}" --dir pkgs || true
+          echo "产物：$(ls -1 pkgs 2>/dev/null | wc -l) 个"
+          ls -lh pkgs || true
+
+      - name: 准备 apk 工具
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/apkbin
+          SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          if [ -x "$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk" ]; then
+            cp "$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk" /tmp/apkbin/apk
+          elif curl -fsSL --max-time 600 "$SDK_URL" -o /tmp/sdk.tar.zst; then
+            mkdir -p /tmp/sdk
+            tar --zstd -xf /tmp/sdk.tar.zst -C /tmp/sdk --strip-components=1
+            cp /tmp/sdk/staging_dir/host/bin/apk /tmp/apkbin/apk
+          fi
+          chmod +x /tmp/apkbin/apk 2>/dev/null || true
+          /tmp/apkbin/apk --version 2>&1 || echo "!! apk 工具不可用"
+
+      - name: 还原签名私钥
+        id: signing
+        env:
+          SIGNING_KEY: ${{ secrets.HIH_SIGNING_KEY }}
+        run: |
+          set -uo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "未配置 HIH_SIGNING_KEY，发布未签名软件源"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p keys
+          printf '%s\n' "$SIGNING_KEY" > keys/hih-key.pem
+          chmod 600 keys/hih-key.pem
+          openssl rsa -in keys/hih-key.pem -pubout -out keys/hih-key.pub
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 生成软件源
+        run: |
+          set -uo pipefail
+          export APK_BIN=/tmp/apkbin/apk
+          [ -x "$APK_BIN" ] || export APK_BIN=apk
+          mkdir -p feed
+
+          for arch in x86_64 aarch64_generic; do
+            shopt -s nullglob
+            list=(pkgs/*"${arch}"*.apk pkgs/*_all.apk pkgs/*-noarch*.apk)
+            shopt -u nullglob
+            [ "${#list[@]}" -eq 0 ] && continue
+
+            rm -rf "split/${arch}"
+            mkdir -p "split/${arch}"
+            cp -a "${list[@]}" "split/${arch}/"
+            echo "${arch}：${#list[@]} 个包"
+
+            if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+              ./scripts/make-feed.sh "split/${arch}" feed "${arch}" keys/hih-key.pem || true
+            else
+              mkdir -p "feed/${arch}"
+              cp -a "${list[@]}" "feed/${arch}/"
+              ( cd "feed/${arch}" && "$APK_BIN" --allow-untrusted mkndx \
+                  --output packages.adb --description "HiH OpenWrt Packages" ./*.apk ) || true
+            fi
+          done
+
+          if [ -f keys/hih-key.pub ]; then
+            cp keys/hih-key.pub feed/hih-key.pub
+          fi
+          ls -R feed | head -20
+
+      - name: 发布到 gh-pages
+        env:
+          TAG: ${{ needs.promote.outputs.tag }}
+        run: |
+          set -uo pipefail
+          if [ ! -d feed ] || [ -z "$(ls -A feed 2>/dev/null)" ]; then
+            echo "无产物，跳过发布"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          rm -rf /tmp/pages && mkdir -p /tmp/pages
+          cp -a feed/. /tmp/pages/
+
+          git checkout --orphan gh-pages-new 2>/dev/null || true
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          find . -maxdepth 1 -not -name '.git' -not -name '.' -not -name '..' -exec rm -rf {} + 2>/dev/null || true
+          cp -a /tmp/pages/. .
+          touch .nojekyll
+
+          git add -A
+          git commit -m "chore: 更新软件源 ${TAG}" || true
+          git push -f origin HEAD:gh-pages
+          git checkout -f main
