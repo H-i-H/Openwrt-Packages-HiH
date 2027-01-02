@@ -39,8 +39,11 @@ jobs:
 
           if [ -z "$TAG" ]; then
             echo "没有待处理的 pre-release，结束"
+            echo "has_tag=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "has_tag=true" >> "$GITHUB_OUTPUT"
           echo "待验证的 Release：${TAG}"
 
           # 检查编译工作流是否成功
@@ -64,6 +67,7 @@ jobs:
 
       - name: 验证产物可用性
         id: verify
+        if: steps.target.outputs.has_tag == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.target.outputs.tag }}
@@ -115,7 +119,7 @@ jobs:
           fi
 
       - name: 编译通过，合并临时分支到 main
-        if: steps.verify.outputs.ok == 'true'
+        if: steps.target.outputs.has_tag == 'true' && steps.verify.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -137,7 +141,7 @@ jobs:
           echo "已合并 ${BRANCH} 到 main"
 
       - name: 删除已合并的临时分支
-        if: steps.verify.outputs.ok == 'true'
+        if: steps.target.outputs.has_tag == 'true' && steps.verify.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -149,7 +153,7 @@ jobs:
           esac
 
       - name: 通过验证，转为正式版
-        if: steps.verify.outputs.ok == 'true'
+        if: steps.target.outputs.has_tag == 'true' && steps.verify.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.target.outputs.tag }}
@@ -171,7 +175,7 @@ jobs:
           echo "已转为正式版：${TAG}"
 
       - name: 验证失败，丢弃临时分支
-        if: steps.verify.outputs.ok == 'false'
+        if: steps.target.outputs.has_tag == 'true' && steps.verify.outputs.ok == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -186,7 +190,7 @@ jobs:
           esac
 
       - name: 未通过验证，保持预发布
-        if: steps.verify.outputs.ok == 'false'
+        if: steps.target.outputs.has_tag == 'true' && steps.verify.outputs.ok == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.target.outputs.tag }}

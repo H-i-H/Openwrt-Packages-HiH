@@ -1,0 +1,140 @@
+name: 发布软件源
+
+on:
+  workflow_run:
+    workflows: [ "转为正式版" ]
+    types: [ completed ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: 生成并发布签名软件源
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 查找最新正式版
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          TAG="$(gh release list --limit 50 --json tagName,isPrerelease,createdAt \
+            | jq -r '[.[] | select(.isPrerelease == false)] | sort_by(.createdAt) | reverse | .[0].tagName // empty' || true)"
+          if [ -z "$TAG" ]; then
+            echo "尚无正式版，跳过软件源发布"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "最新正式版：${TAG}"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: 下载产物
+        if: steps.latest.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          mkdir -p pkgs
+          gh release download "${{ steps.latest.outputs.tag }}" --dir pkgs || true
+          ls -lh pkgs || true
+
+      - name: 下载 apk 工具
+        if: steps.latest.outputs.skip == 'false'
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/apkbin
+          SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          if curl -fsSL "$SDK_URL" -o /tmp/sdk.tar.zst; then
+            mkdir -p /tmp/sdk
+            tar --zstd -xf /tmp/sdk.tar.zst -C /tmp/sdk --strip-components=1
+            cp /tmp/sdk/staging_dir/host/bin/apk /tmp/apkbin/apk
+            chmod +x /tmp/apkbin/apk
+            /tmp/apkbin/apk --version
+          else
+            echo "!! SDK 下载失败，改用 apt 安装 apk-tools"
+            sudo apt-get update -qq && sudo apt-get install -y -qq apk-tools || true
+          fi
+
+      - name: 还原签名私钥
+        id: signing
+        if: steps.latest.outputs.skip == 'false'
+        env:
+          SIGNING_KEY: ${{ secrets.HIH_SIGNING_KEY }}
+        run: |
+          set -uo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "未配置 HIH_SIGNING_KEY，发布未签名软件源"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p keys
+          printf '%s\n' "$SIGNING_KEY" > keys/hih-key.pem
+          chmod 600 keys/hih-key.pem
+          openssl rsa -in keys/hih-key.pem -pubout -out keys/hih-key.pub
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 生成软件源
+        if: steps.latest.outputs.skip == 'false'
+        run: |
+          set -uo pipefail
+          export APK_BIN=/tmp/apkbin/apk
+          [ -x "$APK_BIN" ] || export APK_BIN=apk
+          mkdir -p feed
+
+          for arch in x86_64 aarch64_generic; do
+            shopt -s nullglob
+            pkgs=(pkgs/*"${arch}"*.apk pkgs/*_all.apk)
+            shopt -u nullglob
+            [ "${#pkgs[@]}" -eq 0 ] && continue
+
+            mkdir -p "split/${arch}"
+            cp -a "${pkgs[@]}" "split/${arch}/"
+
+            if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+              ./scripts/make-feed.sh "split/${arch}" feed "${arch}" keys/hih-key.pem || true
+            else
+              mkdir -p "feed/${arch}"
+              cp -a "${pkgs[@]}" "feed/${arch}/"
+              ( cd "feed/${arch}" && "$APK_BIN" --allow-untrusted mkndx \
+                  --output packages.adb --description "HiH OpenWrt Packages" ./*.apk ) || true
+            fi
+          done
+
+          if [ -f keys/hih-key.pub ]; then
+            cp keys/hih-key.pub feed/hih-key.pub
+          fi
+          ls -R feed | head -20
+
+      - name: 发布到 gh-pages
+        if: steps.latest.outputs.skip == 'false'
+        run: |
+          set -uo pipefail
+          if [ ! -d feed ] || [ -z "$(ls -A feed 2>/dev/null)" ]; then
+            echo "无产物，跳过发布"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin gh-pages 2>/dev/null || true
+
+          rm -rf /tmp/pages
+          mkdir -p /tmp/pages
+          cp -a feed/. /tmp/pages/
+
+          git checkout --orphan gh-pages-new 2>/dev/null || true
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          find . -maxdepth 1 -not -name '.git' -not -name '.' -not -name '..' -exec rm -rf {} + 2>/dev/null || true
+          cp -a /tmp/pages/. .
+          touch .nojekyll
+
+          git add -A
+          git commit -m "chore: 更新软件源 ${{ steps.latest.outputs.tag }}" || true
+          git push -f origin HEAD:gh-pages
+          git checkout -f main
