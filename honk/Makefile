@@ -48,11 +48,18 @@ HONK_GIT_TAG:=$(if $(HONK_GIT_TAG),$(HONK_GIT_TAG),v0.1.0-beta.8)
 
 PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
+PKG_SOURCE_PROTO:=git
+PKG_SOURCE_URL:=https://github.com/daeuniverse/honk.git
+PKG_SOURCE_VERSION:=$(HONK_GIT_TAG)
+PKG_SOURCE_DATE:=2026-12-01
+PKG_MIRROR_HASH:=skip
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
 include $(INCLUDE_DIR)/package.mk
 
-HONK_SRC:=$(PKG_DIR)/src
+# 源码由 OpenWrt 的下载机制按 PKG_SOURCE_VERSION 自动获取，不再依赖仓库内的副本。
+# 本地调试时可设 HONK_LOCAL_SRC=<path> 覆盖。
+HONK_SRC:=$(if $(HONK_LOCAL_SRC),$(HONK_LOCAL_SRC),$(PKG_BUILD_DIR))
 
 define Package/honk
   SECTION:=net
@@ -81,13 +88,13 @@ define Package/honk/description
 endef
 
 define Build/Prepare
-	@if [ ! -d "$(HONK_SRC)" ]; then \
-		echo "honk: the source tree is missing at $(HONK_SRC)"; \
-		echo "honk: run 'git clone https://github.com/daeuniverse/honk src' in $(PKG_DIR)"; \
-		exit 1; \
+	# 先调用默认实现，把 dl/ 中的源码包解压到 PKG_BUILD_DIR。
+	$(call Build/Prepare/Default)
+	# 本地调试时可设 HONK_LOCAL_SRC=<path> 覆盖。
+	@if [ -n "$(HONK_LOCAL_SRC)" ]; then \
+		mkdir -p $(PKG_BUILD_DIR); \
+		$(CP) $(HONK_LOCAL_SRC)/. $(PKG_BUILD_DIR)/; \
 	fi
-	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(HONK_SRC)/. $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile

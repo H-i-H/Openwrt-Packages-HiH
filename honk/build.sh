@@ -38,7 +38,31 @@ esac
 
 # OpenWrt's build system exports flags for autotools style packages; the Rust
 # crates and CMake derive their own flags from the compiler wrappers below
+# OpenWrt's build system injects CARGO_* / RUST* variables through the package
+# Makefile. They are meant for OpenWrt's own Rust packages and make cargo resolve
+# this workspace differently (it then rejects `default-features = false` on
+# inherited workspace dependencies). Clear them all and let rustup's toolchain
+# from rust-toolchain.toml drive the build.
 unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+unset RUSTC RUSTDOC CARGO_BUILD_TARGET CARGO_TARGET_DIR CARGO_HOME
+unset CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER
+unset CARGO_NET_OFFLINE CARGO_NET_GIT_FETCH_WITH_CLI
+for _v in $(env | sed -n 's/^\(CARGO_[A-Za-z0-9_]*\|RUST[A-Za-z0-9_]*\)=.*/\1/p'); do
+  unset "$_v"
+done
+
+# OpenWrt's host toolchain (feeds/packages/lang/rust) installs its own cargo into
+# staging_dir/<target>/host/bin, and the package Makefile puts that directory first
+# on PATH. Its cargo (1.96.0) rejects `default-features = false` on inherited
+# workspace dependencies, which this workspace uses. Prepend rustup's bin directory
+# so the toolchain pinned in rust-toolchain.toml is the one that builds honk-core.
+RUSTUP_BIN="$(dirname "$(command -v rustup 2>/dev/null || echo "$HOME/.cargo/bin/rustup")")"
+if [ -x "${RUSTUP_BIN}/cargo" ]; then
+  PATH="${RUSTUP_BIN}:${PATH}"
+  export PATH
+fi
+echo "honk: using cargo $(cargo --version 2>&1) from $(command -v cargo 2>&1)"
+
 
 echo "honk: building ${version} from tag ${tag} for ${HONK_ARCH_PACKAGES} (${target})"
 echo "honk: C compiler ${cc}"
@@ -57,6 +81,8 @@ BIN_DIR="${HONK_SRC}/.ccwrap"
 mkdir -p "${BIN_DIR}"
 cat > "${BIN_DIR}/openwrt-cc" <<'WRAPPER'
 #!/bin/sh
+# OpenWrt 交叉编译器包装：剥离 clang 风格的 target 参数，并把 -lstdc++
+# 替换为 OpenWrt musl 版 libstdc++ 的完整路径。
 case "${0##*/}" in
   *cxx*) cc="${OPENWRT_CXX}" ;;
   *)     cc="${OPENWRT_CC}" ;;
@@ -65,8 +91,9 @@ if [ -z "${cc}" ]; then
   echo "${0##*/}: OPENWRT_CC / OPENWRT_CXX is not set" >&2
   exit 1
 fi
+
 skip_next=0
-kept=""
+args=""
 for arg in "$@"; do
   if [ "${skip_next}" = 1 ]; then
     skip_next=0
@@ -75,17 +102,64 @@ for arg in "$@"; do
   case "${arg}" in
     --target=*) ;;
     -target|--target) skip_next=1 ;;
-    *) kept="${kept}
-${arg}" ;;
+    -lstdc++)
+      if [ -n "${HIH_LIBSTDCPP_DIR:-}" ] && [ -f "${HIH_LIBSTDCPP_DIR}/libstdc++.so.6" ]; then
+        args="${args} ${HIH_LIBSTDCPP_DIR}/libstdc++.so.6"
+        echo "openwrt-cc: replaced -lstdc++ with musl libstdc++" >&2
+      else
+        args="${args} ${arg}"
+      fi
+      ;;
+    *)
+      args="${args} ${arg}"
+      ;;
   esac
 done
-# The kept args are intentionally re-split, as upstream does: CMake and rustc
-# pass them pre-split and none of them contain spaces here.
-# shellcheck disable=SC2086
-exec "${cc}" $(printf '%s' "${kept}" | tail -n +2)
+
+extra=""
+if [ -n "${HIH_LIBSTDCPP_DIR:-}" ]; then
+  extra="-B${HIH_LIBSTDCPP_DIR} -L${HIH_LIBSTDCPP_DIR}"
+fi
+
+# 用 eval 保留参数边界：链接参数中含 --version-script=<path> 等带 = 的选项，
+# 直接 unquoted 展开会被 shell 分词破坏。
+eval exec \"\${cc}\" ${extra} ${args}
 WRAPPER
 chmod +x "${BIN_DIR}/openwrt-cc"
 ln -sf openwrt-cc "${BIN_DIR}/openwrt-cxx"
+
+# 让链接器优先使用 OpenWrt 工具链的 musl 版 libstdc++，而不是宿主机的 glibc 版。
+# OpenWrt 的 musl 工具链提供 libstdc++.so / libstdc++.a，其符号与 musl 匹配；
+# 宿主机的 /usr/lib/gcc/x86_64-linux-gnu/*/libstdc++.a 依赖 glibc 符号
+# （__isoc23_strtoul、__sprintf_chk、__libc_single_threaded），链接必然失败。
+# OPENWRT_CC 是裸命令名（x86_64-openwrt-linux-musl-gcc），必须先用 command -v
+# 解析出绝对路径，否则 dirname 得到 "."，找不到工具链的 libstdc++。
+cc_abs="$(command -v "${cc}" 2>/dev/null || printf '%s' "${cc}")"
+TOOLCHAIN_BIN="$(cd "$(dirname "${cc_abs}")" 2>/dev/null && pwd || dirname "${cc_abs}")"
+TOOLCHAIN_ROOT="$(dirname "${TOOLCHAIN_BIN}")"
+LIBSTDCPP_DIR=""
+for d in \
+  "${TOOLCHAIN_ROOT}/lib" \
+  "${TOOLCHAIN_ROOT}/usr/lib" \
+  "${TOOLCHAIN_ROOT}/lib64" \
+  "${TOOLCHAIN_ROOT}/usr/lib64" \
+  "${TOOLCHAIN_BIN}/../lib" \
+  "${TOOLCHAIN_BIN}/../usr/lib"; do
+  if ls "${d}"/libstdc++.so* >/dev/null 2>&1 || ls "${d}"/libstdc++.a >/dev/null 2>&1; then
+    LIBSTDCPP_DIR="$(cd "${d}" && pwd)"
+    break
+  fi
+done
+if [ -n "${LIBSTDCPP_DIR}" ]; then
+  echo "honk: using OpenWrt libstdc++ from ${LIBSTDCPP_DIR}"
+  export HIH_LIBSTDCPP_DIR="${LIBSTDCPP_DIR}"
+else
+  echo "honk: warning, no OpenWrt libstdc++ found under ${TOOLCHAIN_ROOT}" >&2
+  LIBSTDCPP_DIR=""
+fi
+# 注意：不要导出 LIBRARY_PATH。它会同时影响宿主机目标（x86_64-unknown-linux-gnu）
+# 的 build script 链接，使其误用 musl 工具链的库而失败。改为只通过目标的
+# RUSTFLAGS -L 参数生效。
 
 target_lower="$(printf '%s' "${target}" | tr '-' '_')"
 target_upper="$(printf '%s' "${target}" | tr 'a-z-' 'A-Z_')"
@@ -135,14 +209,45 @@ echo "honk: embedding the doona UI from ${HONK_DOONA_DIR}"
 #    either and everything is linked dynamically.
 # ---------------------------------------------------------------------------
 echo "honk: building honk-core"
+
+# Cargo 对最终二进制链接器的选择优先读取 .cargo/config.toml 中的
+# [target.<triple>] linker 配置，CARGO_TARGET_*_RUSTFLAGS 里的 -C linker=
+# 对 bin crate 的最终链接不生效（rustc 会回退到默认 cc）。这里直接写入
+# 构建目录的 .cargo/config.toml，确保链接器是我们的包装脚本。
+mkdir -p "${HONK_SRC}/.cargo"
+cat > "${HONK_SRC}/.cargo/config.toml" <<CFG
+[target.${target}]
+linker = "${BIN_DIR}/openwrt-cc"
+rustflags = [
+  "-C", "link-self-contained=no",
+  "-C", "target-feature=-crt-static",
+]
+CFG
+echo "honk: wrote .cargo/config.toml with linker ${BIN_DIR}/openwrt-cc"
+
+# Cargo.toml 的 [profile.release] 设置了 lto = true 与 codegen-units = 1。
+# 在 LTO 模式下 rustc 通过链接器插件链接，会忽略 -C linker= 指定的自定义链接器
+# 并回退到默认 cc，导致我们的 openwrt-cc 包装脚本从不执行，-lstdc++ 因此解析到
+# 宿主机的 glibc 版 libstdc++.a（依赖 __isoc23_strtoul、__sprintf_chk、
+# __libc_single_threaded，这些符号在 musl 中不存在）。关闭 LTO 后，
+# -C linker= 才会生效，链接器包装脚本才能拦截并修正 libstdc++ 的解析。
+export CARGO_PROFILE_RELEASE_LTO=off
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
+
+# 内存受限环境下，链接 honk-core 的 rustc 进程约需 2.1 GB 常驻内存。
+# 用 -j1 强制单任务编译；内存充足时可提高，可用 HONK_CARGO_JOBS 覆盖。
+: "${HONK_CARGO_JOBS:=1}"
+
 env \
   "CC_${target_lower}=${BIN_DIR}/openwrt-cc" \
   "CXX_${target_lower}=${BIN_DIR}/openwrt-cxx" \
   "CARGO_TARGET_${target_upper}_LINKER=${BIN_DIR}/openwrt-cc" \
-  "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C link-self-contained=no -C target-feature=-crt-static" \
+  "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C linker=${BIN_DIR}/openwrt-cc -C link-self-contained=no -C target-feature=-crt-static -C link-arg=-B${LIBSTDCPP_DIR:-/nonexistent} -C link-arg=-L${LIBSTDCPP_DIR:-/nonexistent} -C link-arg=-l:libstdc++.so.6 -C link-arg=-Wl,-rpath-link,${LIBSTDCPP_DIR:-/nonexistent}" \
   "BINDGEN_EXTRA_CLANG_ARGS=${bindgen_args}" \
   "GITHUB_REF=refs/tags/${tag}" \
-  cargo build --release -p honk-core --features ebpf,native-ui --target "${target}"
+  cargo build --release -j"${HONK_CARGO_JOBS}" -p honk-core --features ebpf,native-ui --target "${target}"
 
 binary="target/${target}/release/honk-core"
 if [ ! -f "${binary}" ]; then

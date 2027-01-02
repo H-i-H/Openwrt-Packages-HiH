@@ -16,3 +16,7 @@ sing-box
 cups
 honk
 kmod-tcp-bbr
+
+# honk 的必需依赖：BTF 数据包与 geo 数据包
+vmlinux-btf
+honk-geodata

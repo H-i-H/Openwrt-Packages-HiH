@@ -1,3 +1,8 @@
 dist/
 sdk/
 *.tar
+honk/src/
+honk/src/target/
+honk/src/.doona/
+honk/src/.ccwrap/
+honk/src/.cargo/
