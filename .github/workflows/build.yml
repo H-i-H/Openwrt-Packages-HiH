@@ -173,52 +173,68 @@ jobs:
           pkgs="${{ needs.plan.outputs.packages }}"
           echo "待编译包：${pkgs}"
 
-          # honk 的源码不入库（.gitignore 排除），需从上游克隆
-          case " $pkgs " in
-            *" honk "*)
-              echo "==== 克隆 honk 上游源码 ===="
-              if [ ! -d honk/src/.git ]; then
-                rm -rf honk/src
-                git clone --depth 1 --branch v0.1.0-beta.8 \
-                  https://github.com/daeuniverse/honk honk/src || \
-                git clone --depth 1 \
-                  https://github.com/daeuniverse/honk honk/src
-              fi
-              ls honk/src | head -5
-              echo "honk 源码已就绪：$(du -sh honk/src | cut -f1)"
-              ;;
-          esac
-
-          # 移除 CI 不需要的忽略规则，避免 feeds 看不到包
-          if [ -f .gitignore.ci ]; then
-            rm -f .gitignore.ci
-          fi
-          echo "==== 可识别的包 ===="
+          # 说明：honk/Makefile 使用 OpenWrt 标准下载机制
+          # （PKG_SOURCE_PROTO:=git + PKG_SOURCE_URL），
+          # make 时会自动从上游克隆源码，无需在此准备。
+          # honk/src/ 仅为本地调试副本（配合 HONK_LOCAL_SRC），不入库。
+          echo "==== 仓库中的包 ===="
           for d in */; do
-            [ -f "$d/Makefile" ] && echo "  ${d%/}"
+            name="${d%/}"
+            [ -f "$d/Makefile" ] || continue
+            if grep -qE "^[[:space:]]*define (Package|KernelPackage)/" "$d/Makefile" || \
+               grep -qE "feeds/luci/luci\.mk" "$d/Makefile"; then
+              echo "  ${name}"
+            fi
           done
 
       - name: 配置 feed
         run: |
           set -uo pipefail
           cd "$GITHUB_WORKSPACE/sdk"
-          # hih feed 指向本仓库
-          grep -q "src-link hih" feeds.conf.default 2>/dev/null || \
-            echo "src-link hih ../packages" >> feeds.conf.default
-          echo "==== feeds.conf.default 中 hih 相关 ===="
+
+          echo "==== 环境诊断 ===="
+          echo "工作区：$GITHUB_WORKSPACE"
+          echo "仓库目录："
+          ls -la "$GITHUB_WORKSPACE/packages" | head -30
+          echo ""
+          echo "honk 目录："
+          ls -la "$GITHUB_WORKSPACE/packages/honk" 2>/dev/null | head -10 || echo "!! honk 目录不存在"
+
+          echo ""
+          echo "==== 方式一：尝试 feeds（src-link 绝对路径）===="
+          # 使用绝对路径，避免相对路径解析问题
+          grep -v "^src-link hih" feeds.conf.default > feeds.conf.tmp 2>/dev/null || true
+          mv feeds.conf.tmp feeds.conf.default
+          echo "src-link hih $GITHUB_WORKSPACE/packages" >> feeds.conf.default
           grep hih feeds.conf.default
 
-          echo "==== feeds update hih ===="
-          ./scripts/feeds update hih 2>&1 | tail -5 || echo "!! update hih 失败"
+          ./scripts/feeds update hih 2>&1 | tail -3 || echo "!! update hih 失败"
+          ./scripts/feeds install -a -p hih 2>&1 | tail -3 || echo "!! install hih 失败"
 
-          echo "==== feeds install hih ===="
-          ./scripts/feeds install -a -p hih 2>&1 | tail -5 || echo "!! install hih 失败"
+          if [ -d package/feeds/hih ]; then
+            echo "✓ feeds 方式成功"
+            ls -la package/feeds/hih/ | head -20
+          else
+            echo "!! feeds 方式失败，改用直接复制"
 
-          ./scripts/feeds install -a 2>&1 | tail -3 || true
+            echo "==== 方式二：直接复制到 SDK 的 package 目录 ===="
+            mkdir -p package/hih
+            for d in "$GITHUB_WORKSPACE/packages"/*/; do
+              name="$(basename "$d")"
+              case "$name" in
+                .git|.github|docs|scripts|keys|dist|sdk) continue ;;
+              esac
+              if [ -f "$d/Makefile" ]; then
+                cp -a "$d" "package/hih/$name"
+                echo "  已复制：$name"
+              fi
+            done
 
-          echo "==== 确认包是否被识别 ===="
-          ls -la package/feeds/hih/ 2>/dev/null | head -20 || echo "!! package/feeds/hih 不存在"
-          ls -la package/feeds/hih/honk 2>/dev/null | head -5 || echo "!! honk 未被识别"
+            echo ""
+            echo "==== 确认复制结果 ===="
+            ls -la package/hih/ | head -30
+            ls -la package/hih/honk/ 2>/dev/null | head -10 || echo "!! honk 未复制"
+          fi
 
       - name: 生成配置
         run: |
@@ -265,10 +281,31 @@ jobs:
           done
           echo "编译顺序：${ordered}"
 
+          # 判断包路径：feeds 安装为 package/feeds/hih，直接复制为 package/hih
+          base=""
+          if [ -d package/feeds/hih ]; then
+            base="package/feeds/hih"
+          elif [ -d package/hih ]; then
+            base="package/hih"
+          else
+            echo "!! 未找到包目录，无法编译"
+            find package -maxdepth 2 -type d -name "hih" 2>/dev/null
+            exit 1
+          fi
+          echo "包基础路径：${base}"
+
+          echo "==== 可用包 ===="
+          ls "$base" 2>/dev/null || true
+
           rc=0
           for p in $ordered; do
+            if [ ! -d "${base}/${p}" ]; then
+              echo "!! ${p} 在 ${base} 中不存在，跳过"
+              rc=1
+              continue
+            fi
             echo "==== 编译 ${p} ===="
-            if ! make "package/feeds/hih/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a /tmp/build.log | tail -5; then
+            if ! make "${base}/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a /tmp/build.log | tail -5; then
               echo "!! ${p} 编译失败"
               rc=1
             fi
