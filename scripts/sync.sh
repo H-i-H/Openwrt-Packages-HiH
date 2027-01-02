@@ -119,14 +119,28 @@ json.dump(data, open(p, 'w'), indent=2, ensure_ascii=False)
 PY
 done < "$TMP/groups.txt"
 
-# 变更检测：计算每个软件包目录的内容校验值（SHA-256）
+# 变更检测：计算每个软件包目录的内容校验值（SHA-256）。
+# 只统计核心文件——Makefile、源码、脚本、配置文件；说明类文件（Markdown、
+# README、LICENSE、CHANGELOG 等）的变更不触发编译，避免文档更新引起无谓构建。
 NEW="$TMP/manifest.sha"
 : > "$NEW"
 for d in */; do
   d="${d%/}"
   case "$d" in scripts|dist|sdk) continue;; esac
   [ -f "$d/Makefile" ] || continue
-  h="$(find "$d" -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+  h="$(find "$d" -type f -not -path '*/.git/*' \
+        ! -iname '*.md' \
+        ! -iname '*.markdown' \
+        ! -iname 'readme*' \
+        ! -iname 'license*' \
+        ! -iname 'copying*' \
+        ! -iname 'changelog*' \
+        ! -iname 'authors*' \
+        ! -iname 'contributors*' \
+        ! -iname '.gitignore' \
+        ! -iname '.gitattributes' \
+        ! -path '*/.github/*' \
+        -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
   echo "$h $d" >> "$NEW"
 done
 

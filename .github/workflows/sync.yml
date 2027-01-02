@@ -1,0 +1,98 @@
+name: 每周同步上游
+
+on:
+  schedule:
+    # 每周一 03:00 UTC 执行
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    name: 同步上游软件包
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      has_changes: ${{ steps.sync.outputs.has_changes }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 配置 git 身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 同步上游
+        id: sync
+        run: |
+          set -euo pipefail
+          ./scripts/sync.sh --ci 2>&1 | tee sync.log
+
+          # 读取 sync.sh 写入的变更列表
+          changed="$(grep -oP '^changed=\K.*' "$GITHUB_OUTPUT" 2>/dev/null || true)"
+          if [ -z "$changed" ]; then
+            changed="$(awk -F= '/^changed=/{print $2}' "$GITHUB_OUTPUT" 2>/dev/null || true)"
+          fi
+
+          echo "上游变更：${changed:-（无）}"
+
+          # 只保留 build.list 中列出的包
+          filtered=""
+          for p in $changed; do
+            if grep -qxE "[[:space:]]*${p}[[:space:]]*" build.list 2>/dev/null; then
+              filtered="${filtered} ${p}"
+            fi
+          done
+          filtered="${filtered# }"
+
+          echo "changed=${filtered}" >> "$GITHUB_OUTPUT"
+          if [ -n "$filtered" ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "需编译的包：${filtered:-（无）}"
+
+      - name: 提交同步结果
+        if: steps.sync.outputs.changed != ''
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "无实际改动，跳过提交"
+          else
+            git commit -m "chore: 同步上游软件包 $(date -u +%Y-%m-%d)"
+            git push origin HEAD
+            echo "已提交并推送同步结果"
+          fi
+
+  build:
+    name: 触发编译
+    needs: sync
+    if: needs.sync.outputs.has_changes == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 触发编译工作流
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "以下包需要编译：${{ needs.sync.outputs.changed }}"
+          gh workflow run build.yml \
+            -f packages="${{ needs.sync.outputs.changed }}" \
+            -f target=all \
+            --repo "${{ github.repository }}"
+          echo "已触发编译工作流"
+
+  skip:
+    name: 无需编译
+    needs: sync
+    if: needs.sync.outputs.has_changes != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "上游无核心变更，或仅有文档更新，本次不编译"

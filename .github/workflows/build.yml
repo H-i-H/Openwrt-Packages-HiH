@@ -1,0 +1,259 @@
+name: 编译软件包
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - '**.markdown'
+      - '**/README*'
+      - '**/LICENSE*'
+      - '**/CHANGELOG*'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: '要编译的包（空格分隔，留空则自动判定）'
+        required: false
+        default: ''
+      target:
+        description: '目标架构（all 表示全部）'
+        required: false
+        default: 'all'
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    name: 判定需编译的包
+    runs-on: ubuntu-24.04
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 判定变更包
+        id: plan
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.packages }}" ]; then
+            pkgs="${{ github.event.inputs.packages }}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            pkgs="$(./scripts/changed-packages.sh HEAD~1..HEAD | tr '\n' ' ' | xargs)"
+          else
+            # push 事件：比较本次推送前后的提交
+            before="${{ github.event.before }}"
+            after="${{ github.sha }}"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ]; then
+              pkgs="$(./scripts/changed-packages.sh "${before}..${after}" | tr '\n' ' ' | xargs)"
+            else
+              pkgs="$(./scripts/changed-packages.sh HEAD~1..HEAD | tr '\n' ' ' | xargs)"
+            fi
+          fi
+
+          echo "需编译的包：${pkgs:-（无）}"
+          echo "packages=${pkgs}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$pkgs" ]; then
+            echo "has_work=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "tag=v$(date -u +%Y.%m.%d)-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: 编译 ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            sdk_path: x86/64
+            sdk_name: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            arch: x86_64
+          - target: aarch64_generic
+            sdk_path: armsr/armv8
+            sdk_name: openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            arch: aarch64_generic
+
+    steps:
+      - name: 检出软件包仓库
+        uses: actions/checkout@v4
+        with:
+          path: packages
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential clang llvm lld libelf-dev pahole \
+            zstd rsync curl jq gettext libssl-dev \
+            python3 python3-setuptools swig unzip
+
+      - name: 安装 Rust 工具链
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: 恢复 SDK 缓存
+        uses: actions/cache@v4
+        with:
+          path: sdk
+          key: sdk-25.12.6-${{ matrix.target }}-${{ hashFiles('packages/build.list') }}
+          restore-keys: |
+            sdk-25.12.6-${{ matrix.target }}-
+
+      - name: 下载 OpenWrt SDK
+        run: |
+          if [ -x sdk/scripts/feeds ]; then
+            echo "复用缓存中的 SDK"
+          else
+            rm -rf sdk && mkdir -p sdk && cd sdk
+            curl -fsSL -o sdk.tar.zst \
+              "https://downloads.openwrt.org/releases/25.12.6/targets/${{ matrix.sdk_path }}/${{ matrix.sdk_name }}"
+            tar --zstd -xf sdk.tar.zst --strip-components=1
+            rm -f sdk.tar.zst
+          fi
+          ls sdk | head -3
+
+      - name: 配置 feed
+        run: |
+          cd sdk
+          # hih feed 指向本仓库
+          grep -q "src-link hih" feeds.conf.default 2>/dev/null || \
+            echo "src-link hih ../packages" >> feeds.conf.default
+          ./scripts/feeds update hih 2>&1 | tail -2
+          ./scripts/feeds install -a -p hih 2>&1 | tail -2
+          ./scripts/feeds install -a 2>&1 | tail -2
+
+      - name: 生成配置
+        run: |
+          cd sdk
+          pkgs="${{ needs.plan.outputs.packages }}"
+          cat > .config <<EOF
+          CONFIG_SIGNED_PACKAGES=n
+          CONFIG_ALL_NONSHARED=n
+          CONFIG_ALL_KMODS=n
+          CONFIG_ALL=n
+          CONFIG_AUTOREMOVE=n
+          CONFIG_BUILDBOT=n
+          EOF
+          for p in $pkgs; do
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+            echo "已启用：${p}"
+          done
+          # honk 需要其依赖
+          case " $pkgs " in
+            *" honk "*)
+              echo "CONFIG_PACKAGE_vmlinux-btf=y" >> .config
+              echo "CONFIG_PACKAGE_honk-geodata=y" >> .config
+              ;;
+          esac
+          case " $pkgs " in
+            *" open-app-filter "*|*" oaf "*|*" luci-app-oaf "*)
+              echo "CONFIG_PACKAGE_kmod-oaf=y" >> .config 2>/dev/null || true
+              ;;
+          esac
+          make defconfig >/dev/null 2>&1
+          grep -c "^CONFIG_PACKAGE_.*=y$" .config
+
+      - name: 编译（仅变更的包）
+        run: |
+          cd sdk
+          pkgs="${{ needs.plan.outputs.packages }}"
+          # 依赖顺序：先编译被依赖的包
+          ordered=""
+          for p in vmlinux-btf honk-geodata; do
+            case " $pkgs " in *" $p "*) ordered="$ordered $p" ;; esac
+          done
+          for p in $pkgs; do
+            case " $ordered " in *" $p "*) ;; *) ordered="$ordered $p" ;; esac
+          done
+          echo "编译顺序：${ordered}"
+
+          rc=0
+          for p in $ordered; do
+            echo "==== 编译 ${p} ===="
+            if ! make "package/feeds/hih/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a build.log | tail -5; then
+              echo "!! ${p} 编译失败"
+              rc=1
+            fi
+          done
+          exit $rc
+
+      - name: 收集产物
+        if: always()
+        run: |
+          mkdir -p artifacts
+          cd sdk
+          find bin -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} ../artifacts/ \;
+          cd ../artifacts
+          echo "==== 产物 ===="
+          ls -lh
+          echo "ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkgs-${{ matrix.arch }}
+          path: artifacts/*
+          retention-days: 30
+          if-no-files-found: warn
+
+  prerelease:
+    name: 发布为 pre-release
+    needs: [plan, build]
+    if: needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 下载全部产物
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 创建 pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.plan.outputs.tag }}"
+          mkdir -p release
+          find artifacts -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} release/ \;
+          count="$(ls release 2>/dev/null | wc -l)"
+          echo "产物数量：${count}"
+
+          if [ "$count" -eq 0 ]; then
+            echo "无产物，不创建 Release"
+            exit 1
+          fi
+
+          cat > notes.md <<EOF
+          自动构建产物（待转正）
+
+          - 构建时间：$(date -u '+%Y-%m-%d %H:%M:%S') UTC
+          - 提交：$(git rev-parse --short HEAD)
+          - 本次编译的包：${{ needs.plan.outputs.packages }}
+
+          该 Release 为预发布状态。验证通过后将自动转为正式版；
+          若验证未通过，则保持预发布状态，不会转为正式版。
+          EOF
+
+          gh release create "${TAG}" release/* \
+            --title "${TAG}" \
+            --notes-file notes.md \
+            --prerelease
+          echo "已创建 pre-release：${TAG}"
