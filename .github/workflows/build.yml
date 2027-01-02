@@ -193,7 +193,7 @@ jobs:
           rc=0
           for p in $ordered; do
             echo "==== 编译 ${p} ===="
-            if ! make "package/feeds/hih/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a build.log | tail -5; then
+            if ! make "package/feeds/hih/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a /tmp/build.log | tail -5; then
               echo "!! ${p} 编译失败"
               rc=1
             fi

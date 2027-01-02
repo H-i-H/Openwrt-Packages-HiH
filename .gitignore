@@ -10,3 +10,7 @@ honk/src/.cargo/
 # 软件源签名私钥，绝不提交
 keys/*.pem
 *.pem
+
+# 同步日志，不提交
+sync.log
+*.log

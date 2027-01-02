@@ -33,7 +33,7 @@ jobs:
         id: sync
         run: |
           set -euo pipefail
-          ./scripts/sync.sh --ci 2>&1 | tee sync.log
+          ./scripts/sync.sh --ci 2>&1 | tee -a /tmp/sync.log
 
           # 读取 sync.sh 写入的变更列表
           changed="$(grep -oP '^changed=\K.*' "$GITHUB_OUTPUT" 2>/dev/null || true)"
@@ -63,7 +63,9 @@ jobs:
       - name: 提交同步结果
         if: steps.sync.outputs.changed != ''
         run: |
+          # 只添加软件包与元数据，排除日志等临时文件
           git add -A
+          git reset -q -- '*.log' 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "无实际改动，跳过提交"
           else
