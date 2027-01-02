@@ -122,18 +122,48 @@ jobs:
           restore-keys: |
             sdk-25.12.6-${{ matrix.target }}-
 
+      - name: 安装 zstd
+        run: |
+          command -v zstd >/dev/null 2>&1 || sudo apt-get install -y -qq zstd
+          zstd --version
+          df -h / | tail -1
+
       - name: 下载 OpenWrt SDK
         run: |
+          set -uo pipefail
           if [ -x sdk/scripts/feeds ]; then
             echo "复用缓存中的 SDK"
           else
+            URL="https://downloads.openwrt.org/releases/25.12.6/targets/${{ matrix.sdk_path }}/${{ matrix.sdk_name }}"
+            echo "下载地址：${URL}"
             rm -rf sdk && mkdir -p sdk && cd sdk
-            curl -fsSL -o sdk.tar.zst \
-              "https://downloads.openwrt.org/releases/25.12.6/targets/${{ matrix.sdk_path }}/${{ matrix.sdk_name }}"
-            tar --zstd -xf sdk.tar.zst --strip-components=1
+
+            # 带重试下载，显示进度，便于诊断
+            ok=0
+            for i in 1 2 3; do
+              if curl -fL --retry 3 --connect-timeout 30 --max-time 900 \
+                   -o sdk.tar.zst "$URL"; then
+                ok=1; break
+              fi
+              echo "第 ${i} 次下载失败，5 秒后重试"
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::SDK 下载失败：${URL}"
+              curl -sI "$URL" | head -5 || true
+              exit 1
+            fi
+
+            ls -lh sdk.tar.zst
+            tar --zstd -xf sdk.tar.zst --strip-components=1 || {
+              echo "::error::解压失败，zstd 版本：$(zstd --version 2>&1 || echo 缺失)"
+              exit 1
+            }
             rm -f sdk.tar.zst
           fi
-          ls sdk | head -3
+          echo "SDK 目录内容："
+          ls sdk | head -5
+          df -h / | tail -1
 
       - name: 配置 feed
         run: |
