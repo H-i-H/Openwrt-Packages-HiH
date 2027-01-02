@@ -305,11 +305,19 @@ jobs:
               continue
             fi
             echo "==== 编译 ${p} ===="
-            if ! make "${base}/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a /tmp/build.log | tail -5; then
-              echo "!! ${p} 编译失败"
+            # 注意：管道会掩盖 make 的退出码，必须用 PIPESTATUS 取真实结果
+            make "${base}/${p}/compile" V=s -j"$(nproc)" 2>&1 | tee -a /tmp/build.log | tail -20
+            make_rc=${PIPESTATUS[0]}
+            if [ "$make_rc" -ne 0 ]; then
+              echo "!! ${p} 编译失败（make 退出码 ${make_rc}）"
+              echo "---- ${p} 失败日志尾部 ----"
+              tail -60 /tmp/build.log
               rc=1
+            else
+              echo "✓ ${p} 编译成功"
             fi
           done
+          echo "编译结果汇总：$([ $rc -eq 0 ] && echo 全部成功 || echo 存在失败)"
           exit $rc
 
       - name: 收集产物
@@ -329,16 +337,55 @@ jobs:
           echo "==== SDK bin 目录结构 ===="
           find sdk/bin -maxdepth 3 -type d 2>/dev/null | head -20 || true
 
-          count="$(find sdk/bin -type f \( -name "*.apk" -o -name "*.ipk" \) 2>/dev/null | wc -l)"
-          echo "找到 ${count} 个包文件"
+          # 只收集本次编译的本仓库包。
+          # 不能 find sdk/bin 全量收集：OpenWrt 会连带构建大量官方依赖包
+          # （上次收集到 948 个 kmod-* 等），超出 GitHub Release 的 1000 附件上限。
+          pkgs="${{ needs.plan.outputs.packages }}"
+          echo "本仓库的包：${pkgs}"
 
-          if [ "$count" -gt 0 ]; then
-            find sdk/bin -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} artifacts/ \;
-          fi
+          count=0
+          for p in $pkgs; do
+            found=0
+            # 精确匹配包名开头的产物，排除 -dev/-src/-dbg 等
+            while IFS= read -r f; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                *-dev.apk|*-dev_*|*-src.apk|*-dbg.apk|*-dbg_*) continue ;;
+              esac
+              cp "$f" artifacts/
+              echo "  + $(basename "$f")"
+              found=1
+              count=$((count+1))
+            done < <(find sdk/bin -type f 2>/dev/null | grep -E "/${p}[-_][0-9][^/]*\.(apk|ipk)$" || true)
+
+            # 包名目录兜底（产物文件名与包名可能不同）
+            for d in $(find sdk/bin -maxdepth 4 -type d -name "$p" 2>/dev/null); do
+              while IFS= read -r f; do
+                [ -f "$f" ] || continue
+                b="$(basename "$f")"
+                [ -f "artifacts/$b" ] && continue
+                case "$b" in
+                  *-dev.apk|*-dev_*|*-src.apk|*-dbg.apk|*-dbg_*) continue ;;
+                esac
+                cp "$f" artifacts/
+                echo "  + $b（来自目录 $p）"
+                found=1
+                count=$((count+1))
+              done < <(find "$d" -maxdepth 1 -type f \( -name "*.apk" -o -name "*.ipk" \) 2>/dev/null || true)
+            done
+
+            [ "$found" -eq 0 ] && echo "  ! ${p} 未产出包文件"
+          done
 
           cd "$GITHUB_WORKSPACE/artifacts"
           echo "==== 产物 ===="
           ls -lh || true
+          total="$(ls -1 2>/dev/null | wc -l)"
+          echo "共 ${total} 个包文件"
+          if [ "$total" -gt 200 ]; then
+            echo "!! 产物数量异常（${total}），疑似收集范围过大"
+            ls -1 | head -30
+          fi
           echo "ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
           exit 0
 
