@@ -160,6 +160,7 @@ jobs:
               exit 1
             }
             rm -f sdk.tar.zst
+            cd "$GITHUB_WORKSPACE"
           fi
           echo "SDK 目录内容："
           ls sdk | head -5
@@ -167,7 +168,7 @@ jobs:
 
       - name: 配置 feed
         run: |
-          cd sdk
+          cd "$GITHUB_WORKSPACE/sdk"
           # hih feed 指向本仓库
           grep -q "src-link hih" feeds.conf.default 2>/dev/null || \
             echo "src-link hih ../packages" >> feeds.conf.default
@@ -177,7 +178,7 @@ jobs:
 
       - name: 生成配置
         run: |
-          cd sdk
+          cd "$GITHUB_WORKSPACE/sdk"
           pkgs="${{ needs.plan.outputs.packages }}"
           cat > .config <<EOF
           CONFIG_SIGNED_PACKAGES=n
@@ -208,7 +209,7 @@ jobs:
 
       - name: 编译（仅变更的包）
         run: |
-          cd sdk
+          cd "$GITHUB_WORKSPACE/sdk"
           pkgs="${{ needs.plan.outputs.packages }}"
           # 依赖顺序：先编译被依赖的包
           ordered=""
@@ -233,13 +234,32 @@ jobs:
       - name: 收集产物
         if: always()
         run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE"
           mkdir -p artifacts
-          cd sdk
-          find bin -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} ../artifacts/ \;
-          cd ../artifacts
+
+          if [ ! -d sdk ]; then
+            echo "!! sdk 目录不存在，无法收集产物"
+            ls -la
+            echo "ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          echo "==== SDK bin 目录结构 ===="
+          find sdk/bin -maxdepth 3 -type d 2>/dev/null | head -20 || true
+
+          count="$(find sdk/bin -type f \( -name "*.apk" -o -name "*.ipk" \) 2>/dev/null | wc -l)"
+          echo "找到 ${count} 个包文件"
+
+          if [ "$count" -gt 0 ]; then
+            find sdk/bin -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp {} artifacts/ \;
+          fi
+
+          cd "$GITHUB_WORKSPACE/artifacts"
           echo "==== 产物 ===="
-          ls -lh
+          ls -lh || true
           echo "ARCH=${{ matrix.arch }}" >> "$GITHUB_ENV"
+          exit 0
 
       - name: 上传产物
         if: always()
