@@ -164,6 +164,7 @@ run_singbox() {
 	json_add_string "direct_dns_query_strategy" "${direct_dns_query_strategy}"
 
 	[ -n "$remote_dns_query_strategy" ] && json_add_string "remote_dns_query_strategy" "${remote_dns_query_strategy}"
+	remote_dns_protocol=${remote_dns_protocol:-tcp}
 	case "$remote_dns_protocol" in
 		udp|quic)
 			local _dns_address=$(echo "$remote_dns_udp_server" | awk -F '#' '{print $1}')
@@ -1434,7 +1435,10 @@ start_haproxy() {
 	fi
 	local haproxy_path=$TMP_PATH/haproxy
 	local haproxy_conf="config.cfg"
-	lua $APP_PATH/haproxy.lua -path ${haproxy_path} -conf ${haproxy_conf}
+	lua "$APP_PATH/haproxy.lua" -path "$haproxy_path" -conf "$haproxy_conf" || {
+		log_i18n 0 "HAProxy configuration generation failed."
+		return 1
+	}
 	ln_run "$(first_type haproxy)" haproxy "/dev/null" -f "${haproxy_path}/${haproxy_conf}"
 }
 
@@ -1511,6 +1515,7 @@ acl_app() {
 				dnsmasq_filter_proxy_ipv6=${filter_proxy_ipv6}
 				dns_shunt=${dns_shunt:-dnsmasq}
 				dns_mode=${dns_mode:-dns2socks}
+				v2ray_dns_mode=${v2ray_dns_mode:-tcp}
 				remote_dns=$(normalize_dns "${remote_dns:-1.1.1.1}")
 				use_default_dns=${use_default_dns:-direct}
 			fi
@@ -1750,6 +1755,7 @@ start() {
 	nftflag=0
 	USE_TABLES=""
 	check_run_environment
+	set_cache_var "USE_TABLES" "$USE_TABLES"
 	if [ "$ENABLED_DEFAULT_ACL" = 1 ] || [ "$ENABLED_ACLS" = 1 ]; then
 		[ "$(uci -q get dhcp.@dnsmasq[0].dns_redirect)" = "1" ] && {
 			uci -q set ${CONFIG}.@global[0].dnsmasq_dns_redirect='1'
@@ -1772,8 +1778,15 @@ start() {
 			return 1
 		}
 	}
-	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh start
-	set_cache_var "USE_TABLES" "$USE_TABLES"
+	if [ "$USE_TABLES" = "nftables" ] && [ "$(config_n_get @global_forwarding[0] reload_blackhole 0)" = "1" ] &&
+	   { [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$ENABLED_ACLS" = "1" ]; }; then
+		source $APP_PATH/${USE_TABLES}.sh start || {
+			PASSWALL_RESTART=0 "$APP_PATH/app.sh" stop
+			return 1
+		}
+	else
+		[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh start
+	fi
 	if [ "$ENABLED_DEFAULT_ACL" = 1 ] || [ "$ENABLED_ACLS" = 1 ]; then
 		bridge_nf_ipt=$(sysctl -e -n net.bridge.bridge-nf-call-iptables)
 		set_cache_var "bak_bridge_nf_ipt" "$bridge_nf_ipt"
@@ -1806,7 +1819,15 @@ start() {
 stop() {
 	clean_log
 	eval_cache_var
-	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	if [ "${PASSWALL_RESTART:-0}" = "1" ] && [ "$USE_TABLES" = "nftables" ] &&
+	   [ "$(config_n_get @global_forwarding[0] prefer_nft 1)" = "1" ] &&
+	   [ "$(config_n_get @global_forwarding[0] reload_blackhole 0)" = "1" ] &&
+	   { [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$ENABLED_ACLS" = "1" ]; } &&
+	   { [ "$(config_n_get @global[0] enabled 0)" = "1" ] || [ "$(config_n_get @global[0] acl_enable 0)" = "1" ]; }; then
+		source $APP_PATH/nftables.sh blackhole
+	else
+		[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	fi
 	delete_ip2route
 	# 结束 SS 插件进程
 	# kill_all xray-plugin v2ray-plugin obfs-local shadow-tls

@@ -39,7 +39,7 @@
   },
   "passwall": {
     "repo": "https://github.com/Openwrt-Passwall/openwrt-passwall.git",
-    "commit": "6bef71fb55247a9cc60bb37d6975132d0d8fcda1",
+    "commit": "743690dbc63fe012fd0b5ec7695bb7611770b9c7",
     "dirs": [
       "luci-app-passwall"
     ]
@@ -60,7 +60,7 @@
   },
   "passwall-deps": {
     "repo": "https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git",
-    "commit": "d7933a0dec4007e09f1f0db4e902c3088c889ed7",
+    "commit": "8a9b42cafb12e6aea5df2d946cd04509628627ff",
     "dirs": [
       "xray-core",
       "sing-box"
