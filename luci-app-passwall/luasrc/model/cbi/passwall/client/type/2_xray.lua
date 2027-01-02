@@ -7,7 +7,8 @@ local m, s1 = ...
 local type_name = "Xray"
 
 s1.fields["type"]:value(type_name, "Xray")
-if not s1.fields["type"].default then
+if not s1.val["type"] then
+	s1.val["type"] = type_name
 	s1.fields["type"].default = type_name
 end
 
@@ -44,11 +45,7 @@ o:value("masque", "MASQUE")
 o:value("_balancing", translate("Balancing"))
 o:value("_shunt", translate("Shunt"))
 o:value("_iface", translate("Custom Interface"))
-local protocol_val = m:get(s.section, "protocol")
-local formvalue_proto = s.fields["protocol"]:formvalue(s.section)
-if formvalue_proto then
-	protocol_val = formvalue_proto
-end
+local protocol_val = api.cbi_preview_protocol(s, s1)
 
 local load_balancing_options = protocol_val == "_balancing"
 local load_shunt_options = protocol_val == "_shunt"
@@ -749,12 +746,12 @@ end
 o = s:option(Value, "user_agent", translate("User-Agent"))
 o.default = ""
 o:value("", translate("default"))
-o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.131 Safari/537.36", "chrome")
-o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:90.0) Gecko/20100101 Firefox/90.0", "firefox")
-o:value("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.1.1 Safari/605.1.15", "safari")
-o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36 Edg/91.0.864.70", "edge")
+o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36", "chrome")
+o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0", "firefox")
+o:value("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15", "safari")
+o:value("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0", "edge")
 o:value("Go-http-client/1.1", "golang")
-o:value("curl/7.68.0", "curl")
+o:value("curl/8.24.0", "curl")
 o:depends({ tcp_guise = "http" })
 o:depends({ transport = "ws" })
 o:depends({ transport = "httpupgrade" })

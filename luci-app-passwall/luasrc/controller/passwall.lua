@@ -41,16 +41,18 @@ function index()
 	entry({"admin", "services", appname, "node_subscribe"}, cbi(appname .. "/client/node_subscribe"), _("Node Subscribe"), 3).dependent = true
 	entry({"admin", "services", appname, "other"}, cbi(appname .. "/client/other"), _("Other Settings"), 92).leaf = true
 	if api.is_finded("haproxy") then
-		entry({"admin", "services", appname, "haproxy"}, cbi(appname .. "/client/haproxy"), _("Load Balancing"), 93).leaf = true
+		entry({"admin", "services", appname, "haproxy"}, cbi(appname .. "/client/haproxy"), _("Load Balancing"), 98).leaf = true
 	end
-	entry({"admin", "services", appname, "app_update"}, cbi(appname .. "/client/app_update"), _("App Update"), 95).leaf = true
-	entry({"admin", "services", appname, "rule"}, cbi(appname .. "/client/rule"), _("Rule Manage"), 96).leaf = true
-	entry({"admin", "services", appname, "rule_list"}, cbi(appname .. "/client/rule_list", {autoapply = true}), _("Rule List"), 97).leaf = true
+	entry({"admin", "services", appname, "app_update"}, cbi(appname .. "/client/app_update"), _("App Update"), 100).leaf = true
+	entry({"admin", "services", appname, "rule"}, cbi(appname .. "/client/rule_list", {autoapply = true}), _("Rule Manage"), 96)
+	entry({"admin", "services", appname, "rule", "shunt"}, cbi(appname .. "/client/shunt_rule_list")).leaf = true
+	entry({"admin", "services", appname, "rule", "update"}, cbi(appname .. "/client/rule_update")).leaf = true
+	entry({"admin", "services", appname, "rule_list"}, alias("admin", "services", appname, "rule")).leaf = true
 	entry({"admin", "services", appname, "node_subscribe_config"}, cbi(appname .. "/client/node_subscribe_config")).leaf = true
 	entry({"admin", "services", appname, "node_config"}, cbi(appname .. "/client/node_config")).leaf = true
 	entry({"admin", "services", appname, "shunt_rules"}, cbi(appname .. "/client/shunt_rules")).leaf = true
 	entry({"admin", "services", appname, "socks_config"}, cbi(appname .. "/client/socks_config")).leaf = true
-	entry({"admin", "services", appname, "acl"}, cbi(appname .. "/client/acl"), _("Access control"), 98).leaf = true
+	entry({"admin", "services", appname, "acl"}, cbi(appname .. "/client/acl"), _("Access control"), 93).leaf = true
 	entry({"admin", "services", appname, "acl_config"}, cbi(appname .. "/client/acl_config")).leaf = true
 	entry({"admin", "services", appname, "log"}, template(appname .. "/log/log"), _("Runtime Logs"), 999).leaf = true
 
@@ -520,14 +522,17 @@ function update_config()
 end
 
 function add_node()
-	local redirect = http.formvalue("redirect")
-
 	local uid = api.gen_random_char()
-	uci:section(c_config, "nodes", uid)
-
 	local group = http.formvalue("group")
+	uci:section(c_config, "nodes", uid)
 	if group and group ~= "default" then
 		uci_set(uid, "group", group)
+	end
+
+	-- 页面添加时只创建节点并保留分组，类型由编辑页保存时写入。
+	if http.formvalue("redirect") == "1" then
+		uci_save()
+		return http.redirect(api.url("node_config", uid))
 	end
 
 	if api.is_finded("ipt2socks") then
@@ -546,13 +551,8 @@ function add_node()
 		uci_set(uid, "type", "Naiveproxy")
 	end
 
-	if redirect == "1" then
-		uci_save()
-		http.redirect(api.url("node_config", uid))
-	else
-		uci_save(true, true)
-		http_write_json({result = uid})
-	end
+	uci_save(true, true)
+	http_write_json({result = uid})
 end
 
 function set_node()
@@ -1327,7 +1327,7 @@ function delete_select_shunt_rules()
 	end)
 	if redirect == "1" then
 		uci_save()
-		http.redirect(api.url("rule"))
+		http.redirect(api.url("rule", "shunt"))
 	else
 		uci_save(true, true)
 	end

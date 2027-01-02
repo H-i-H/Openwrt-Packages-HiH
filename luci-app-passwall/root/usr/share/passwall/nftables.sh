@@ -43,8 +43,10 @@ NFTSET_BLOCK6_STATIC="${NFTSET_BLOCK6}_static"
 NFTSET_SHUNT6_STATIC="${NFTSET_SHUNT6}_static"
 
 # ASCII code for PSW1.Use whatever,just not the same.
-# Keep the 0x00ff0000 field clear to avoid Tailscale connmark restoration.
+# Preserve the Tailscale field independently in packet and connection marks.
 FWMARK="0x50005731"
+FWMARK_MASK="0xff00ffff"
+FWMARK_PRESERVE="0x00ff0000"
 
 FWI=$(uci -q get firewall.passwall.path 2>/dev/null)
 FAKE_IP="198.18.0.0/16"
@@ -132,21 +134,39 @@ RULE_LAST_INDEX() {
 	echo "${_index:-${default}}"
 }
 
+proxy_sink() {
+	local action="$1" name="PSW_SINK_$2" prefix="$3"
+	if [ "${RELOAD_BLACKHOLE:-0}" != "1" ]; then
+		printf '%s' "${prefix}${action}"
+		return
+	fi
+	if ! grep -Fxq "$name" "$TMP_PATH/psw_sinks" 2>/dev/null; then
+		printf '%s\n' "$name" >> "$TMP_PATH/psw_sinks"
+		nft "add chain $NFTABLE_NAME $name" >/dev/null
+		nft "flush chain $NFTABLE_NAME $name" >/dev/null
+		if [ "$2" = "ICMP" ]; then
+			nft "add rule $NFTABLE_NAME $name counter $action" >/dev/null
+		elif [ "${2#TPROXY}" != "$2" ]; then
+			nft "add rule $NFTABLE_NAME $name meta l4proto { tcp, udp } counter $action return" >/dev/null
+			nft "add rule $NFTABLE_NAME $name counter drop" >/dev/null
+		else
+			nft "add rule $NFTABLE_NAME $name meta l4proto { tcp, udp } counter $action" >/dev/null
+		fi
+	fi
+	printf '%s' "${prefix}jump $name"
+}
+
 REDIRECT() {
-	local s="counter redirect"
-	[ -n "$1" ] && {
-		local s="$s to :$1"
-		[ "$2" = "TPROXY" ] && {
-			s="counter meta mark ${FWMARK} tproxy to :$1"
-		}
-		[ "$2" = "TPROXY4" ] && {
-			s="counter meta mark ${FWMARK} tproxy ip to :$1"
-		}
-		[ "$2" = "TPROXY6" ] && {
-			s="counter meta mark ${FWMARK} tproxy ip6 to :$1"
-		}
-	}
-	echo $s
+	if [ -z "${1:-}" ]; then
+		proxy_sink "redirect" "ICMP" "counter "
+		return
+	fi
+	case "${2:-}" in
+		TPROXY) proxy_sink "tproxy to :$1" "TPROXY_$1" "counter meta mark and ${FWMARK_MASK} == ${FWMARK} " ;;
+		TPROXY4) proxy_sink "tproxy ip to :$1" "TPROXY4_$1" "counter meta mark and ${FWMARK_MASK} == ${FWMARK} " ;;
+		TPROXY6) proxy_sink "tproxy ip6 to :$1" "TPROXY6_$1" "counter meta mark and ${FWMARK_MASK} == ${FWMARK} " ;;
+		*) proxy_sink "redirect to :$1" "REDIR_$1" "counter " ;;
+	esac
 }
 
 gen_nft_tables() {
@@ -270,6 +290,13 @@ gen_nftset() {
 		create) nft "add set $NFTABLE_NAME $name $definition" ;;
 		replace)
 			# Set flags cannot be changed in place. Replace the set atomically.
+			# 同一集合可能由多个 ACL 共用，提交前只安排一次重建。
+			if [ -n "$NFT_ATOMIC_BATCH" ]; then
+				case " $replaced_sets " in
+					*" $name "*) return 0 ;;
+				esac
+				replaced_sets="$replaced_sets $name"
+			fi
 			nft -f - <<-EOF
 			delete set $NFTABLE_NAME $name
 			create set $NFTABLE_NAME $name $definition
@@ -281,7 +308,7 @@ gen_nftset() {
 get_jump_nft() {
 	case "$1" in
 	direct)
-		echo "mark != ${FWMARK} counter return"
+		echo "meta mark and ${FWMARK_MASK} != ${FWMARK} counter return"
 		;;
 	proxy)
 		if [ -n "$2" ] && [ -n "$(echo $2 | grep "^counter")" ]; then
@@ -512,8 +539,10 @@ load_acl() {
 					nft "add rule $NFTABLE_NAME PSW_MANGLE ip protocol tcp ${_ipt_source} tcp dport 53 counter return comment \"$remarks\""
 					nft "add rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto udp ${_ipt_source} udp dport 53 counter return comment \"$remarks\""
 					nft "add rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto tcp ${_ipt_source} tcp dport 53 counter return comment \"$remarks\""
-					nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto udp ${_ipt_source} udp dport 53 counter redirect to :$dns_redirect comment \"$remarks\""
-					nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto tcp ${_ipt_source} tcp dport 53 counter redirect to :$dns_redirect comment \"$remarks\""
+					local dns_action="counter redirect to :$dns_redirect"
+					[ "$dns_redirect" = "53" ] || dns_action="$(REDIRECT "$dns_redirect")"
+					nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto udp ${_ipt_source} udp dport 53 ${dns_action} comment \"$remarks\""
+					nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto tcp ${_ipt_source} tcp dport 53 ${dns_action} comment \"$remarks\""
 					[ -z "$(get_cache_var "ACL_${sid}_default")" ] && log 2 "${msg}$(i18n "DNS will redirected to the dedicated DNS server [%s]." "${dns_redirect}")"
 				fi
 
@@ -698,8 +727,10 @@ load_acl() {
 			nft "add rule $NFTABLE_NAME PSW_MANGLE ip protocol tcp tcp dport 53 counter return comment \"默认\""
 			nft "add rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto udp udp dport 53 counter return comment \"默认\""
 			nft "add rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto tcp tcp dport 53 counter return comment \"默认\""
-			nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto udp udp dport 53 counter redirect to :${DNS_REDIRECT} comment \"默认\""
-			nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto tcp tcp dport 53 counter redirect to :${DNS_REDIRECT} comment \"默认\""
+			local dns_action="counter redirect to :${DNS_REDIRECT}"
+			[ "$DNS_REDIRECT" = "53" ] || dns_action="$(REDIRECT "${DNS_REDIRECT}")"
+			nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto udp udp dport 53 ${dns_action} comment \"默认\""
+			nft "add rule $NFTABLE_NAME PSW_DNS meta l4proto tcp tcp dport 53 ${dns_action} comment \"默认\""
 			[ "$DNS_REDIRECT" = "53" ] || {
 				log 2 "${msg}$(i18n "DNS will redirected to the dedicated DNS server [%s]." "${DNS_REDIRECT}")"
 			}
@@ -941,7 +972,7 @@ add_script_mwan3() {
 	}
 }
 
-MWAN3_RULE_ARGS="-m connmark --mark ${FWMARK}/0xffffffff -j RETURN"
+MWAN3_RULE_ARGS="-m connmark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN"
 
 mwan3_stop() {
 	nft list chain ip mangle mwan3_hook >/dev/null 2>&1 || return 0
@@ -1021,6 +1052,21 @@ set_tproxy_sysctl() {
 	done
 }
 
+# 重载时新 LAN 集合尚未提交，将匹配条件写入调用方的 lan_guard。
+proxy_dns_target() {
+	local family=ip set_name="$NFTSET_LAN"
+	case "$1" in
+		*:*) family=ip6; set_name="$NFTSET_LAN6" ;;
+	esac
+	if [ -n "$NFT_ATOMIC_BATCH" ]; then
+		lan_guard="$family daddr != @$set_name "
+	elif nft "get element $NFTABLE_NAME $set_name {$1}" >/dev/null 2>&1; then
+		log_i18n 2 "Upstream DNS server %s is on the direct list. Skipping forced %s proxy forwarding for %s/%s." "$1" "$3" "$3" "$2"
+		return 1
+	fi
+	return 0
+}
+
 add_firewall_rule() {
 	# Keep ISP DNS exceptions separate from any cached node addresses.
 	if [ "$BYPASS_NODE" = "0" ]; then
@@ -1028,9 +1074,34 @@ add_firewall_rule() {
 	fi
 	log_i18n 0 "Starting to load %s firewall rules..." "nftables"
 	gen_nft_tables
+	rm -f "$TMP_PATH/psw_sinks"
 	add_script_mwan3
 	mwan3_start
 	set_tproxy_sysctl
+
+	local NFT_ATOMIC_BATCH="" replaced_sets=""
+	if [ "$RELOAD_BLACKHOLE" = "1" ] && nft list chain $NFTABLE_NAME PSW_RULE >/dev/null 2>&1; then
+		NFT_ATOMIC_BATCH="$TMP_PATH/atomic_reload.nft"
+		: > "$NFT_ATOMIC_BATCH" || return 1
+
+		# 仅在重载时暂存集合、元素和规则，旧黑洞链继续使用原集合。
+		# 查询直接调用系统 nft。支持单字符串、多参数、管道和路由缓存文件。
+		# 提交前解除函数覆盖，期间不要提前返回或并发写入批处理文件。
+		nft() {
+			[ -f "$NFT_ATOMIC_BATCH" ] || return 1
+			case "$*" in
+				"add set "*|"add chain "*|"flush chain "*|"add rule "*|"insert rule "*)
+					printf '%s\n' "$*" >> "$NFT_ATOMIC_BATCH" ;;
+				"-f -") cat >> "$NFT_ATOMIC_BATCH" ;;
+				"-f "*) cat "$2" >> "$NFT_ATOMIC_BATCH" ;;
+				*) command nft "$@"; return $? ;;
+			esac || {
+				# 写入失败时禁止提交不完整的规则。
+				rm -f "$NFT_ATOMIC_BATCH"
+				return 1
+			}
+		}
+	fi
 	gen_nftset $NFTSET_WAN ipv4_addr 0
 	gen_nftset $NFTSET_VPS ipv4_addr 0
 	gen_nftset $NFTSET_GFW ipv4_addr "2d"
@@ -1193,10 +1264,15 @@ add_firewall_rule() {
 
 	#  过滤所有节点IP
 	[ "$BYPASS_NODE" != "0" ] && {
-		filter_vpsip > /dev/null 2>&1 &
-		filter_haproxy > /dev/null 2>&1 &
-		# Prevent some conditions
-		filter_vps_addr $(config_n_get $NODE address) $(config_n_get $NODE download_address) > /dev/null 2>&1 &
+		if [ -n "$NFT_ATOMIC_BATCH" ]; then
+			# 黑洞期间 DNS 查询可能超时，仅将节点 IP 随规则一起提交。
+			filter_vpsip >/dev/null 2>&1
+		else
+			filter_vpsip > /dev/null 2>&1 &
+			filter_haproxy > /dev/null 2>&1 &
+			# Prevent some conditions
+			filter_vps_addr $(config_n_get $NODE address) $(config_n_get $NODE download_address) > /dev/null 2>&1 &
+		fi
 	}
 
 	accept_icmp=$(config_n_get @global_forwarding[0] accept_icmp 0)
@@ -1215,7 +1291,7 @@ add_firewall_rule() {
 	nft "add chain $NFTABLE_NAME PSW_DIVERT"
 	nft "flush chain $NFTABLE_NAME PSW_DIVERT"
 	# Only TCP, UDP Invalid.
-	nft "add rule $NFTABLE_NAME PSW_DIVERT meta l4proto tcp socket transparent 1 mark set ${FWMARK} counter accept"
+	nft "add rule $NFTABLE_NAME PSW_DIVERT meta l4proto tcp socket transparent 1 mark set meta mark and ${FWMARK_PRESERVE} or ${FWMARK} counter accept"
 
 	nft "add chain $NFTABLE_NAME PSW_DNS"
 	nft "flush chain $NFTABLE_NAME PSW_DNS"
@@ -1231,11 +1307,12 @@ add_firewall_rule() {
 	# for ipv4 ipv6 tproxy mark
 	nft "add chain $NFTABLE_NAME PSW_RULE"
 	nft "flush chain $NFTABLE_NAME PSW_RULE"
-	nft "add rule $NFTABLE_NAME PSW_RULE counter meta mark set ct mark"
-	nft "add rule $NFTABLE_NAME PSW_RULE meta mark ${FWMARK} counter return"
-	nft "add rule $NFTABLE_NAME PSW_RULE tcp flags & (fin|syn|rst|ack) == syn counter meta mark set ${FWMARK}"
-	nft "add rule $NFTABLE_NAME PSW_RULE meta l4proto udp ct state { new, related } counter meta mark set ${FWMARK}"
-	nft "add rule $NFTABLE_NAME PSW_RULE counter ct mark set mark"
+	# Restore only a confirmed proxy mark; discard stale packet-only proxy marks.
+	nft "add rule $NFTABLE_NAME PSW_RULE ct mark and ${FWMARK_MASK} == ${FWMARK} counter meta mark set meta mark and ${FWMARK_PRESERVE} or ${FWMARK} return"
+	nft "add rule $NFTABLE_NAME PSW_RULE meta mark and ${FWMARK_MASK} == ${FWMARK} counter meta mark set meta mark and ${FWMARK_PRESERVE}"
+	nft "add rule $NFTABLE_NAME PSW_RULE tcp flags & (fin|syn|rst|ack) == syn counter meta mark set meta mark and ${FWMARK_PRESERVE} or ${FWMARK}"
+	nft "add rule $NFTABLE_NAME PSW_RULE meta l4proto udp ct state { new, related } counter meta mark set meta mark and ${FWMARK_PRESERVE} or ${FWMARK}"
+	nft "add rule $NFTABLE_NAME PSW_RULE meta mark and ${FWMARK_MASK} == ${FWMARK} counter ct mark set ct mark and ${FWMARK_PRESERVE} or ${FWMARK}"
 
 	#ipv4 tproxy mode and udp
 	nft "add chain $NFTABLE_NAME PSW_MANGLE"
@@ -1301,7 +1378,7 @@ add_firewall_rule() {
 	[ -z "${is_tproxy}" ] && nft "add rule $NFTABLE_NAME PSW_NAT ip daddr @$NFTSET_WAN counter return comment \"WAN_IP_RETURN\""
 	nft "add rule $NFTABLE_NAME PSW_MANGLE ip daddr @$NFTSET_WAN counter return comment \"WAN_IP_RETURN\""
 
-	ip rule add fwmark ${FWMARK} table 999 priority 999
+	ip rule add fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999
 	ip route add local 0.0.0.0/0 dev lo table 999
 
 	#ipv6 tproxy mode and udp
@@ -1345,7 +1422,7 @@ add_firewall_rule() {
 
 		nft "add rule $NFTABLE_NAME PSW_MANGLE_V6 ip6 daddr @$NFTSET_WAN6 counter return comment \"WAN6_IP_RETURN\""
 
-		ip -6 rule add fwmark ${FWMARK} table 999 priority 999
+		ip -6 rule add fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999
 		ip -6 route add local ::/0 dev lo table 999
 	}
 
@@ -1376,8 +1453,8 @@ add_firewall_rule() {
 
 		if [ -n "$NODE" ] && ([ -n "${LOCALHOST_TCP_PROXY_MODE}" ] || [ -n "${LOCALHOST_UDP_PROXY_MODE}" ]); then
 			[ -n "$DNS_REDIRECT_PORT" ] && {
-				nft "add rule $NFTABLE_NAME nat_output meta l4proto udp oif lo udp dport 53 counter redirect to :$DNS_REDIRECT_PORT comment \"PSW_DNS\""
-				nft "add rule $NFTABLE_NAME nat_output meta l4proto tcp oif lo tcp dport 53 counter redirect to :$DNS_REDIRECT_PORT comment \"PSW_DNS\""
+				nft "add rule $NFTABLE_NAME nat_output meta l4proto udp oif lo udp dport 53 $(REDIRECT "$DNS_REDIRECT_PORT") comment \"PSW_DNS\""
+				nft "add rule $NFTABLE_NAME nat_output meta l4proto tcp oif lo tcp dport 53 $(REDIRECT "$DNS_REDIRECT_PORT") comment \"PSW_DNS\""
 			}
 		fi
 
@@ -1422,50 +1499,42 @@ add_firewall_rule() {
 		# 加载路由器自身代理 TCP
 		if [ -n "$NODE" ]; then
 			_proxy_tcp_access() {
+				local lan_guard=""
 				[ -n "${2}" ] || return 0
+				proxy_dns_target "$2" "$3" TCP || return 0
 				if echo "${2}" | grep -q -v ':'; then
-					nft "get element $NFTABLE_NAME $NFTSET_LAN {${2}}" &>/dev/null
-					[ $? -eq 0 ] && {
-						log_i18n 2 "Upstream DNS server %s is on the direct list. Skipping forced %s proxy forwarding for %s/%s." "${2}" "TCP" "TCP" "${3}"
-						return 0
-					}
 					if [ -z "${is_tproxy}" ]; then
-						nft insert rule $NFTABLE_NAME PSW_OUTPUT_NAT ip protocol tcp ip daddr ${2} tcp dport ${3} $(REDIRECT $REDIR_PORT)
+						nft "insert rule $NFTABLE_NAME PSW_OUTPUT_NAT ip protocol tcp ${lan_guard}ip daddr ${2} tcp dport ${3} $(REDIRECT $REDIR_PORT)"
 					else
-						nft insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE ip protocol tcp ip daddr ${2} tcp dport ${3} counter jump PSW_RULE
-						nft insert rule $NFTABLE_NAME PSW_MANGLE ip protocol tcp iif lo tcp dport ${3} ip daddr ${2} $(REDIRECT $REDIR_PORT TPROXY4) comment \"本机\"
+						nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE ip protocol tcp ${lan_guard}ip daddr ${2} tcp dport ${3} counter jump PSW_RULE"
+						nft "insert rule $NFTABLE_NAME PSW_MANGLE ip protocol tcp iif lo tcp dport ${3} ${lan_guard}ip daddr ${2} $(REDIRECT $REDIR_PORT TPROXY4) comment \"本机\""
 					fi
 					log_i18n 2 "[%s] Added upstream DNS server %s:%s to the router's %s proxy forwarding chain." "$?" "${2}" "${3}" "TCP"
 				else
-					nft "get element $NFTABLE_NAME $NFTSET_LAN6 {${2}}" &>/dev/null
-					[ $? -eq 0 ] && {
-						log_i18n 2 "Upstream DNS server %s is on the direct list. Skipping forced %s proxy forwarding for %s/%s." "${2}" "TCP" "TCP" "${3}"
-						return 0
-					}
-					nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE_V6 meta l4proto tcp ip6 daddr ${2} tcp dport ${3} counter jump PSW_RULE"
-					nft "insert rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto tcp iif lo tcp dport ${3} ip6 daddr ${2} $(REDIRECT $REDIR_PORT TPROXY6) comment \"本机\""
+					nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE_V6 meta l4proto tcp ${lan_guard}ip6 daddr ${2} tcp dport ${3} counter jump PSW_RULE"
+					nft "insert rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto tcp iif lo tcp dport ${3} ${lan_guard}ip6 daddr ${2} $(REDIRECT $REDIR_PORT TPROXY6) comment \"本机\""
 					log_i18n 2 "[%s] Added upstream DNS server [%s]:%s to the router's %s proxy forwarding chain. Verify that the node supports IPv6 and enable IPv6 transparent proxying." "$?" "${2}" "${3}" "TCP"
 				fi
 			}
 			[ "$TCP_PROXY_DNS" = 1 ] && hosts_foreach REMOTE_DNS _proxy_tcp_access 53
 
 			[ "$accept_icmp" = "1" ] && {
-				[ "${USE_FAKEDNS}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp ip daddr $FAKE_IP counter redirect"
-				[ "${USE_PROXY_LIST}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo ip protocol icmp ip daddr" "$NFTSET_BLACK" "counter redirect"
-				[ "${USE_GFW_LIST}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp ip daddr @$NFTSET_GFW counter redirect"
+				[ "${USE_FAKEDNS}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp ip daddr $FAKE_IP $(REDIRECT)"
+				[ "${USE_PROXY_LIST}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo ip protocol icmp ip daddr" "$NFTSET_BLACK" "$(REDIRECT)"
+				[ "${USE_GFW_LIST}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp ip daddr @$NFTSET_GFW $(REDIRECT)"
 				[ "${CHN_LIST}" != "0" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo ip protocol icmp ip daddr" "$NFTSET_CHN" "$(get_jump_nft ${CHN_LIST})"
-				[ "${USE_SHUNT_NODE}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo ip protocol icmp ip daddr" "$NFTSET_SHUNT" "counter redirect"
-				[ -n "${LOCALHOST_TCP_PROXY_MODE}" ] && [ "${LOCALHOST_TCP_PROXY_MODE}" != "disable" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp counter redirect"
+				[ "${USE_SHUNT_NODE}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo ip protocol icmp ip daddr" "$NFTSET_SHUNT" "$(REDIRECT)"
+				[ -n "${LOCALHOST_TCP_PROXY_MODE}" ] && [ "${LOCALHOST_TCP_PROXY_MODE}" != "disable" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp $(REDIRECT)"
 				nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo ip protocol icmp counter return"
 			}
 
 			[ "$accept_icmpv6" = "1" ] && {
-				[ "${USE_FAKEDNS}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 ip6 daddr $FAKE_IP_6 counter redirect"
-				[ "${USE_PROXY_LIST}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo meta l4proto icmpv6 ip6 daddr" "$NFTSET_BLACK6" "counter redirect"
-				[ "${USE_GFW_LIST}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 ip6 daddr @$NFTSET_GFW6 counter redirect"
+				[ "${USE_FAKEDNS}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 ip6 daddr $FAKE_IP_6 $(REDIRECT)"
+				[ "${USE_PROXY_LIST}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo meta l4proto icmpv6 ip6 daddr" "$NFTSET_BLACK6" "$(REDIRECT)"
+				[ "${USE_GFW_LIST}" = "1" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 ip6 daddr @$NFTSET_GFW6 $(REDIRECT)"
 				[ "${CHN_LIST}" != "0" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo meta l4proto icmpv6 ip6 daddr" "$NFTSET_CHN6" "$(get_jump_nft ${CHN_LIST})"
-				[ "${USE_SHUNT_NODE}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo meta l4proto icmpv6 ip6 daddr" "$NFTSET_SHUNT6" "counter redirect"
-				[ -n "${LOCALHOST_TCP_PROXY_MODE}" ] && [ "${LOCALHOST_TCP_PROXY_MODE}" != "disable" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 counter redirect"
+				[ "${USE_SHUNT_NODE}" = "1" ] && nft_rule_dual "PSW_ICMP_REDIRECT" "oif lo meta l4proto icmpv6 ip6 daddr" "$NFTSET_SHUNT6" "$(REDIRECT)"
+				[ -n "${LOCALHOST_TCP_PROXY_MODE}" ] && [ "${LOCALHOST_TCP_PROXY_MODE}" != "disable" ] && nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 $(REDIRECT)"
 				nft "add rule $NFTABLE_NAME PSW_ICMP_REDIRECT oif lo meta l4proto icmpv6 counter return"
 			}
 
@@ -1507,24 +1576,16 @@ add_firewall_rule() {
 		# 加载路由器自身代理 UDP
 		if [ -n "$NODE" ]; then
 			_proxy_udp_access() {
+				local lan_guard=""
 				[ -n "${2}" ] || return 0
+				proxy_dns_target "$2" "$3" UDP || return 0
 				if echo "${2}" | grep -q -v ':'; then
-					nft "get element $NFTABLE_NAME $NFTSET_LAN {${2}}" &>/dev/null
-					[ $? = 0 ] && {
-						log_i18n 2 "Upstream DNS server %s is on the direct list. Skipping forced %s proxy forwarding for %s/%s." "${2}" "UDP" "UDP" "${3}"
-						return 0
-					}
-					nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE ip protocol udp ip daddr ${2} udp dport ${3} counter jump PSW_RULE"
-					nft "insert rule $NFTABLE_NAME PSW_MANGLE ip protocol udp iif lo ip daddr ${2} $(REDIRECT $REDIR_PORT TPROXY4) comment \"本机\""
+					nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE ip protocol udp ${lan_guard}ip daddr ${2} udp dport ${3} counter jump PSW_RULE"
+					nft "insert rule $NFTABLE_NAME PSW_MANGLE ip protocol udp iif lo ${lan_guard}ip daddr ${2} $(REDIRECT $REDIR_PORT TPROXY4) comment \"本机\""
 					log_i18n 2 "[%s] Added upstream DNS server %s:%s to the router's %s proxy forwarding chain." "$?" "${2}" "${3}" "UDP"
 				else
-					nft "get element $NFTABLE_NAME $NFTSET_LAN6 {${2}}" &>/dev/null
-					[ $? = 0 ] && {
-						log_i18n 2 "Upstream DNS server %s is on the direct list. Skipping forced %s proxy forwarding for %s/%s." "${2}" "UDP" "UDP" "${3}"
-						return 0
-					}
-					nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE_V6 meta l4proto udp ip6 daddr ${2} udp dport ${3} counter jump PSW_RULE"
-					nft "insert rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto udp iif lo ip6 daddr ${2} $(REDIRECT $REDIR_PORT TPROXY6) comment \"本机\""
+					nft "insert rule $NFTABLE_NAME PSW_OUTPUT_MANGLE_V6 meta l4proto udp ${lan_guard}ip6 daddr ${2} udp dport ${3} counter jump PSW_RULE"
+					nft "insert rule $NFTABLE_NAME PSW_MANGLE_V6 meta l4proto udp iif lo ${lan_guard}ip6 daddr ${2} $(REDIRECT $REDIR_PORT TPROXY6) comment \"本机\""
 					log_i18n 2 "[%s] Added upstream DNS server [%s]:%s to the router's %s proxy forwarding chain. Verify that the node supports IPv6 and enable IPv6 transparent proxying." "$?" "${2}" "${3}" "UDP"
 				fi
 			}
@@ -1556,7 +1617,7 @@ add_firewall_rule() {
 		fi
 
 		nft "add rule $NFTABLE_NAME mangle_output oif lo counter return comment \"PSW_OUTPUT_MANGLE\""
-		nft "add rule $NFTABLE_NAME mangle_output meta mark ${FWMARK} counter return comment \"PSW_OUTPUT_MANGLE\""
+		nft "add rule $NFTABLE_NAME mangle_output meta mark and ${FWMARK_MASK} == ${FWMARK} counter return comment \"PSW_OUTPUT_MANGLE\""
 	}
 
 	#  加载ACLS
@@ -1569,14 +1630,43 @@ add_firewall_rule() {
 		done
 	}
 
-	if [ "$BYPASS_NODE" != "0" ]; then
-		filter_direct_node_list > /dev/null 2>&1 &
-	fi
-
 	nft "insert rule $NFTABLE_NAME mangle_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
 	nft "insert rule $NFTABLE_NAME nat_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
 
+	if [ -n "$NFT_ATOMIC_BATCH" ]; then
+		unset -f nft
+		local flush_sets=0
+		[ -f "$TMP_PATH2/.blackhole_flush_sets" ] && flush_sets=1
+		[ -f "$NFT_ATOMIC_BATCH" ] || return 1
+		# 防火墙重载可能改变规则句柄，失败时重新读取并重试一次。
+		reload_nftables "$flush_sets" || reload_nftables "$flush_sets" || {
+			rm -f "$NFT_ATOMIC_BATCH"
+			return 1
+		}
+		rm -f "$NFT_ATOMIC_BATCH"
+		rm -f "$TMP_PATH2/.blackhole_flush_sets"
+	fi
+	rm -f "$TMP_PATH/psw_sinks"
+
+	if [ "$BYPASS_NODE" != "0" ]; then
+		if [ -n "$NFT_ATOMIC_BATCH" ]; then
+			filter_haproxy >/dev/null 2>&1 &
+			filter_vps_addr $(config_n_get $NODE address) $(config_n_get $NODE download_address) >/dev/null 2>&1 &
+		fi
+		filter_direct_node_list > /dev/null 2>&1 &
+	fi
+
 	log_i18n 0 "%s firewall rules load complete!" "nftables"
+	return 0
+}
+
+reload_nftables() {
+	local batch
+	batch=$(delete_nftables_batch "$1" reload) || return 1
+	{
+		printf '%s\n' "$batch"
+		cat "$NFT_ATOMIC_BATCH"
+	} | nft -f -
 }
 
 delete_nftables_batch() {
@@ -1590,10 +1680,11 @@ delete_nftables_batch() {
 		return 1
 	fi
 
+	# 重载沿用停服的集合清单，仅清空元素，保留集合定义供新规则复用。
 	local sets="$NFTSET_LOCAL $NFTSET_LOCAL6"
 	sets="$sets $NFTSET_WAN $NFTSET_WAN6"
 	sets="$sets $NFTSET_LAN $NFTSET_LAN6"
-	sets="$sets $NFTSET_VPS $NFTSET_VPS6 psw_isp_dns psw_isp_dns6"
+	sets="$sets psw_vps psw_vps6 psw_isp_dns psw_isp_dns6"
 	#sets="$sets $NFTSET_SHUNT $NFTSET_SHUNT6"
 	sets="$sets $NFTSET_SHUNT_STATIC $NFTSET_SHUNT6_STATIC"
 	#sets="$sets $NFTSET_GFW $NFTSET_GFW6"
@@ -1606,7 +1697,7 @@ delete_nftables_batch() {
 	sets="$sets $NFTSET_WHITE $NFTSET_WHITE6"
 	sets="$sets $NFTSET_WHITE_STATIC $NFTSET_WHITE6_STATIC"
 
-	batch=$(printf '%s\n' "$rules" | awk -v table="$NFTABLE_NAME" -v sets="$sets" -v flush_sets="$flush_sets" '
+	batch=$(printf '%s\n' "$rules" | awk -v table="$NFTABLE_NAME" -v sets="$sets" -v flush_sets="$flush_sets" -v mode="$2" '
 		BEGIN {
 			count = split(sets, names, /[[:space:]]+/)
 			for (i = 1; i <= count; i++)
@@ -1635,10 +1726,25 @@ delete_nftables_batch() {
 			for (i = 1; i <= chain_count; i++)
 				print "delete chain", table, chains[i]
 			for (i = 1; i <= set_count; i++)
-				print "delete set", table, sets_to_delete[i]
+				print (mode == "reload" ? "flush set" : "delete set"), table, sets_to_delete[i]
 		}
 	') || return 1
-	[ -z "$batch" ] || printf '%s\n' "$batch" | nft -f -
+	[ -z "$batch" ] && return 0
+	if [ "$2" = "reload" ]; then
+		printf '%s\n' "$batch"
+	else
+		printf '%s\n' "$batch" | nft -f -
+	fi
+}
+
+remove_policy_routes() {
+	ip rule del fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999 2>/dev/null
+	ip rule del fwmark ${FWMARK}/0xffffffff table 999 priority 999 2>/dev/null # Legacy unmasked rule
+	ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
+
+	ip -6 rule del fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999 2>/dev/null
+	ip -6 rule del fwmark ${FWMARK}/0xffffffff table 999 priority 999 2>/dev/null # Legacy unmasked rule
+	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
 }
 
 del_firewall_rule() {
@@ -1648,11 +1754,7 @@ del_firewall_rule() {
 		status=1
 	fi
 
-	ip rule del fwmark ${FWMARK} 2>/dev/null
-	ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
-
-	ip -6 rule del fwmark ${FWMARK} 2>/dev/null
-	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
+	remove_policy_routes
 
 	del_script_mwan3
 
@@ -1665,15 +1767,20 @@ flush_include() {
 }
 
 gen_include() {
-	flush_include
 	local nft_chain_file=$TMP_PATH/PSW_RULE.nft
-	echo '#!/bin/sh' > $nft_chain_file
-	nft list table $NFTABLE_NAME >> $nft_chain_file
+	local tmp_file="${nft_chain_file}.$$"
+	nft list table $NFTABLE_NAME > "$tmp_file" && mv -f "$tmp_file" "$nft_chain_file" || {
+		rm -f "$tmp_file"
+		return 1
+	}
+	flush_include
 
 	local __nft=" "
 	__nft=$(cat <<- EOF
 
-		[ -z "\$(nft list chain $NFTABLE_NAME mangle_prerouting | grep PSW_DIVERT)" ] && nft -f ${nft_chain_file}
+		if ! nft list chain $NFTABLE_NAME mangle_prerouting | grep -q PSW_DIVERT; then
+			nft -f "${nft_chain_file}" || return 1
+		fi
 
 		${MY_PATH} update_lan_sets
 		${MY_PATH} update_wan_sets
@@ -1688,27 +1795,72 @@ gen_include() {
 	return 0
 }
 
+blackhole_nftables() {
+	local rules batch
+	rules=$(nft -t list table $NFTABLE_NAME 2>/dev/null) || return 1
+	batch=$(printf '%s\n' "$rules" | awk -v table="$NFTABLE_NAME" '
+		$1 == "chain" && $3 == "{" {
+			if ($2 == "PSW_DIVERT")
+				print "flush chain", table, "PSW_DIVERT"
+			else if ($2 == "PSW_RULE" || $2 ~ /^PSW_SINK_[[:alnum:]_]+$/) {
+				print "flush chain", table, $2
+				print "add rule", table, $2, "counter drop"
+			}
+		}
+	') || return 1
+	[ -z "$batch" ] && return 0
+	printf '%s\n' "$batch" | nft -f -
+}
+
+clear_nftset_cache() {
+	log_i18n 0 "Clear %s." "NFTSet"
+	uci -q delete ${CONFIG}.@global[0].flush_set
+	uci -q commit ${CONFIG}
+	rm -rf $TMP_PATH2/singbox*
+	rm -rf $TMP_PATH2/dnsmasq*
+	rm -rf $TMP_PATH2/geo_output
+	rm -rf $TMP_PATH2/geodata
+	rm -rf $TMP_PATH2/user_rules
+}
+
+blackhole() {
+	[ -z "$(command -v log_i18n)" ] && . "$UTILS_PATH"
+	if blackhole_nftables; then
+		remove_policy_routes
+		if [ "$(config_n_get @global[0] flush_set_on_reboot 0)" = "1" ] || [ "$(config_n_get @global[0] flush_set 0)" = "1" ]; then
+			clear_nftset_cache
+			mkdir -p "$TMP_PATH2"
+			: > "$TMP_PATH2/.blackhole_flush_sets"
+		fi
+		flush_include 2>/dev/null || :
+		log_i18n 0 "Switched %s proxy rules to blackhole during reload." "nftables"
+	else
+		stop
+	fi
+}
+
 start() {
-	[ "$ENABLED_DEFAULT_ACL" = 0 ] && [ "$ENABLED_ACLS" = 0 ] && return
-	add_firewall_rule
+	local RELOAD_BLACKHOLE=$(config_n_get @global_forwarding[0] reload_blackhole 0)
+	[ "$ENABLED_DEFAULT_ACL" = 0 ] && [ "$ENABLED_ACLS" = 0 ] && {
+		[ "$RELOAD_BLACKHOLE" = "1" ] && nft list chain $NFTABLE_NAME PSW_RULE >/dev/null 2>&1 && stop
+		return 0
+	}
+	add_firewall_rule || {
+		stop
+		return 1
+	}
 	gen_include
 }
 
 stop() {
 	[ -z "$(command -v log_i18n)" ] && . "$UTILS_PATH"
 	local flush_sets=0
-	if [ "$(config_n_get @global[0] flush_set_on_reboot 0)" = "1" ] || [ "$(config_n_get @global[0] flush_set 0)" = "1" ]; then
+	if [ -f "$TMP_PATH2/.blackhole_flush_sets" ] || [ "$(config_n_get @global[0] flush_set_on_reboot 0)" = "1" ] || [ "$(config_n_get @global[0] flush_set 0)" = "1" ]; then
 		flush_sets=1
 	fi
+	rm -f "$TMP_PATH2/.blackhole_flush_sets" "$TMP_PATH/atomic_reload.nft" "$TMP_PATH/psw_sinks"
 	if del_firewall_rule "$flush_sets" && [ "$flush_sets" = "1" ]; then
-		log_i18n 0 "Clear %s." "NFTSet"
-		uci -q delete ${CONFIG}.@global[0].flush_set
-		uci -q commit ${CONFIG}
-		rm -rf $TMP_PATH2/singbox*
-		rm -rf $TMP_PATH2/dnsmasq*
-		rm -rf $TMP_PATH2/geo_output
-		rm -rf $TMP_PATH2/geodata
-		rm -rf $TMP_PATH2/user_rules
+		clear_nftset_cache
 	fi
 	flush_include 2>/dev/null || :
 }
@@ -1731,6 +1883,9 @@ update_wan_sets)
 	;;
 update_lan_sets)
 	update_lan_sets
+	;;
+blackhole)
+	blackhole
 	;;
 stop)
 	stop

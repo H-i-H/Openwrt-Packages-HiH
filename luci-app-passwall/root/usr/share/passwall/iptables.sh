@@ -26,8 +26,9 @@ IPSET_WHITE6="psw_white6"
 IPSET_BLOCK6="psw_block6"
 
 # ASCII code for PSW1.Use whatever,just not the same.
-# Keep the 0x00ff0000 field clear to avoid Tailscale connmark restoration.
+# Preserve the Tailscale field independently in packet and connection marks.
 FWMARK="0x50005731"
+FWMARK_MASK="0xff00ffff"
 
 ipt=$(command -v iptables-legacy || command -v iptables)
 ip6t=$(command -v ip6tables-legacy || command -v ip6tables)
@@ -165,7 +166,7 @@ REDIRECT() {
 	[ -n "$1" ] && {
 		local s="$s --to-ports $1"
 		[ "$2" = "TPROXY" ] && {
-			local mark="-m mark --mark ${FWMARK}"
+			local mark="-m mark --mark ${FWMARK}/${FWMARK_MASK}"
 			s="${mark} -j TPROXY --on-port $1"
 		}
 	}
@@ -176,7 +177,7 @@ get_jump_ipt() {
 	case "$1" in
 	direct)
 		local s=""
-		local mark="-m mark ! --mark ${FWMARK}"
+		local mark="-m mark ! --mark ${FWMARK}/${FWMARK_MASK}"
 		s="${mark} -j RETURN"
 		echo $s
 		;;
@@ -1099,16 +1100,16 @@ add_firewall_rule() {
 	fi
 
 	$ipt_m -N PSW_DIVERT
-	$ipt_m -A PSW_DIVERT -j MARK --set-mark ${FWMARK}
+	$ipt_m -A PSW_DIVERT -j MARK --set-xmark ${FWMARK}/${FWMARK_MASK}
 	$ipt_m -A PSW_DIVERT -j ACCEPT
 
 	$ipt_m -N PSW_RULE
 	$ipt_m -A PSW_RULE -m mark --mark 88 -j RETURN
-	$ipt_m -A PSW_RULE -j CONNMARK --restore-mark
-	$ipt_m -A PSW_RULE -m mark --mark ${FWMARK} -j RETURN
-	$ipt_m -A PSW_RULE -p tcp -m tcp --syn -j MARK --set-xmark ${FWMARK}
-	$ipt_m -A PSW_RULE -p udp -m conntrack --ctstate NEW,RELATED -j MARK --set-xmark ${FWMARK}
-	$ipt_m -A PSW_RULE -j CONNMARK --save-mark
+	$ipt_m -A PSW_RULE -j CONNMARK --restore-mark --nfmask ${FWMARK_MASK} --ctmask ${FWMARK_MASK}
+	$ipt_m -A PSW_RULE -m mark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN
+	$ipt_m -A PSW_RULE -p tcp -m tcp --syn -j MARK --set-xmark ${FWMARK}/${FWMARK_MASK}
+	$ipt_m -A PSW_RULE -p udp -m conntrack --ctstate NEW,RELATED -j MARK --set-xmark ${FWMARK}/${FWMARK_MASK}
+	$ipt_m -A PSW_RULE -j CONNMARK --save-mark --nfmask ${FWMARK_MASK} --ctmask ${FWMARK_MASK}
 
 	$ipt_m -N PSW
 	$ipt_m -A PSW $(dst $IPSET_LAN) -j RETURN
@@ -1151,7 +1152,7 @@ add_firewall_rule() {
 	$ipt_m -A PSW_OUTPUT -m conntrack --ctdir REPLY -j RETURN
 	$ipt_m -A PSW_OUTPUT -m mark --mark 0xff/0xff -j RETURN
 
-	ip rule add fwmark ${FWMARK} table 999 priority 999
+	ip rule add fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999
 	ip route add local 0.0.0.0/0 dev lo table 999
 
 	[ "$accept_icmpv6" = "1" ] && {
@@ -1176,16 +1177,16 @@ add_firewall_rule() {
 	fi
 
 	$ip6t_m -N PSW_DIVERT
-	$ip6t_m -A PSW_DIVERT -j MARK --set-mark ${FWMARK}
+	$ip6t_m -A PSW_DIVERT -j MARK --set-xmark ${FWMARK}/${FWMARK_MASK}
 	$ip6t_m -A PSW_DIVERT -j ACCEPT
 
 	$ip6t_m -N PSW_RULE
 	$ip6t_m -A PSW_RULE -m mark --mark 88 -j RETURN
-	$ip6t_m -A PSW_RULE -j CONNMARK --restore-mark
-	$ip6t_m -A PSW_RULE -m mark --mark ${FWMARK} -j RETURN
-	$ip6t_m -A PSW_RULE -p tcp -m tcp --syn -j MARK --set-xmark ${FWMARK}
-	$ip6t_m -A PSW_RULE -p udp -m conntrack --ctstate NEW,RELATED -j MARK --set-xmark ${FWMARK}
-	$ip6t_m -A PSW_RULE -j CONNMARK --save-mark
+	$ip6t_m -A PSW_RULE -j CONNMARK --restore-mark --nfmask ${FWMARK_MASK} --ctmask ${FWMARK_MASK}
+	$ip6t_m -A PSW_RULE -m mark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN
+	$ip6t_m -A PSW_RULE -p tcp -m tcp --syn -j MARK --set-xmark ${FWMARK}/${FWMARK_MASK}
+	$ip6t_m -A PSW_RULE -p udp -m conntrack --ctstate NEW,RELATED -j MARK --set-xmark ${FWMARK}/${FWMARK_MASK}
+	$ip6t_m -A PSW_RULE -j CONNMARK --save-mark --nfmask ${FWMARK_MASK} --ctmask ${FWMARK_MASK}
 
 	$ip6t_f -I FORWARD $(comment "PSW_REJECT") -m mark --mark 88 -p tcp -j REJECT --reject-with tcp-reset
 	$ip6t_f -I FORWARD $(comment "PSW_REJECT") -m mark --mark 88 -p udp -j REJECT
@@ -1207,7 +1208,7 @@ add_firewall_rule() {
 	[ "${USE_DIRECT_LIST}" = "1" ] && $ip6t_m -A PSW_OUTPUT $(dst $IPSET_WHITE6) -j RETURN
 	$ip6t_m -A PSW_OUTPUT -m conntrack --ctdir REPLY -j RETURN
 
-	ip -6 rule add fwmark ${FWMARK} table 999 priority 999
+	ip -6 rule add fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999
 	ip -6 route add local ::/0 dev lo table 999
 
 	[ "$ENABLED_DEFAULT_ACL" = 1 ] && {
@@ -1422,10 +1423,10 @@ add_firewall_rule() {
 		fi
 
 		$ipt_m -I OUTPUT $(comment "mangle-OUTPUT-PSW") -o lo -j RETURN
-		insert_rule_before "$ipt_m" "OUTPUT" "mwan3" "$(comment mangle-OUTPUT-PSW) -m mark --mark ${FWMARK} -j RETURN"
+		insert_rule_before "$ipt_m" "OUTPUT" "mwan3" "$(comment mangle-OUTPUT-PSW) -m mark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN"
 
 		$ip6t_m -I OUTPUT $(comment "mangle-OUTPUT-PSW") -o lo -j RETURN
-		insert_rule_before "$ip6t_m" "OUTPUT" "mwan3" "$(comment mangle-OUTPUT-PSW) -m mark --mark ${FWMARK} -j RETURN"
+		insert_rule_before "$ip6t_m" "OUTPUT" "mwan3" "$(comment mangle-OUTPUT-PSW) -m mark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN"
 	}
 
 	#  加载ACLS
@@ -1438,8 +1439,8 @@ add_firewall_rule() {
 		done
 	}
 
-	$ipt_n -I PREROUTING $(comment "PSW") -m mark --mark ${FWMARK} -j RETURN
-	$ip6t_n -I PREROUTING $(comment "PSW") -m mark --mark ${FWMARK} -j RETURN
+	$ipt_n -I PREROUTING $(comment "PSW") -m mark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN
+	$ip6t_n -I PREROUTING $(comment "PSW") -m mark --mark ${FWMARK}/${FWMARK_MASK} -j RETURN
 
 	if [ "$BYPASS_NODE" != "0" ]; then
 		filter_direct_node_list > /dev/null 2>&1 &
@@ -1453,40 +1454,95 @@ add_firewall_rule() {
 	log_i18n 0 "%s firewall rules load complete!" "iptables"
 }
 
-delete_iptables_batch() {
-	local ipt_bin="$1"
+iptables_batch() {
+	local ipt_bin="$1" mode="$2"
 	local rules batch
 	rules=$("${ipt_bin}-save") || return 1
-	batch=$(printf '%s\n' "$rules" | awk '
-		function emit(command) {
-			if (!changed) print table
-			changed = 1
-			print command
+	batch=$({
+		printf '%s\n' "$rules"
+		if [ "$mode" = "restore" ]; then
+			echo "# restore"
+			cat
+		fi
+	} | awk -v mode="$mode" '
+		function save_rule() {
+			if (!saved) print table
+			saved = 1
+			print
 		}
 		BEGIN { psw_chain = "PSW(_(OUTPUT|DIVERT|DNS|RULE))?" }
+		/^# restore$/ { restore = 1; next }
 		/^\*/ {
 			table = $1
-			chain_count = changed = 0
+			if (restore) {
+				print table
+				printf "%s", remove_rules[table]
+			}
 			next
 		}
-		table ~ /^\*(nat|mangle)$/ && $1 ~ ("^:" psw_chain "$") && $2 == "-" {
+		table !~ /^\*(nat|mangle|filter)$/ { next }
+		restore {
+			# 按保存顺序插入入口，位置以删除旧入口后的规则为基准。
+			if ($1 != "-A" || $2 ~ ("^" psw_chain "$")) {
+				print
+				next
+			}
+			key = table SUBSEP $2
+			pos = 0
+			if ((table == "*mangle" && !/PSW_DIRECT/) || (table == "*nat" && / -j PSW$/)) {
+				if (!anchor[key] || / -p ipv6-icmp /) {
+					print
+					next
+				}
+				pos = anchor[key] - 1
+			}
+			inserted[key]++
+			sub(/^-A [^ ]+ /, "-I " $2 " " (pos + inserted[key]) " ")
+			print
+			next
+		}
+		$1 == "-A" && $2 ~ /^(PREROUTING|OUTPUT|FORWARD|INPUT)$/ {
+			key = table SUBSEP $2
+			entry = 0
+			if (table == "*filter") {
+				entry = $2 ~ /^(FORWARD|INPUT|OUTPUT)$/ && / -m comment --comment "?PSW_REJECT"?( |$)/
+			} else if ($2 ~ /^(PREROUTING|OUTPUT)$/) {
+				entry = $0 ~ (" -(j|g) " psw_chain "$") || / -m comment --comment "?(PSW|PSW_DNS|PSW_DIRECT|mangle-OUTPUT-PSW)"?( |$)/
+			}
+			if (mode == "save" && entry) {
+				save_rule()
+			} else if (entry) {
+				remove_rules[table] = remove_rules[table] "-D" substr($0, 3) "\n"
+			} else if (mode == "restore") {
+				count[key]++
+				if (table == "*mangle" && /mwan3/ && !anchor[key]) anchor[key] = count[key]
+				if (table == "*nat" && /prerouting_rule/) anchor[key] = count[key] + 1
+			}
+		}
+		mode == "save" && ($1 ~ ("^:" psw_chain "$") || ($1 == "-A" && $2 ~ ("^" psw_chain "$"))) {
+			save_rule()
+		}
+		mode != "save" && table != "*filter" && $1 ~ ("^:" psw_chain "$") && $2 == "-" {
 			chains[++chain_count] = substr($1, 2)
-		}
-		table ~ /^\*(nat|mangle)$/ && $1 == "-A" && $2 ~ /^(PREROUTING|OUTPUT)$/ {
-			if ($0 ~ (" -(j|g) " psw_chain "$") || / -m comment --comment "?(PSW|PSW_DNS|PSW_DIRECT|mangle-OUTPUT-PSW)"?( |$)/)
-				emit("-D" substr($0, 3))
-		}
-		table == "*filter" && $1 == "-A" && $2 ~ /^(FORWARD|INPUT|OUTPUT)$/ && / -m comment --comment "?PSW_REJECT"?( |$)/ {
-			emit("-D" substr($0, 3))
 		}
 		$0 == "COMMIT" {
 			# 先清空所有 PassWall 链以解除相互引用，再删除这些链。
-			for (i = 1; i <= chain_count; i++) emit("-F " chains[i])
-			for (i = 1; i <= chain_count; i++) emit("-X " chains[i])
-			if (changed) print "COMMIT"
+			for (i = 1; i <= chain_count; i++) remove_rules[table] = remove_rules[table] "-F " chains[i] "\n"
+			for (i = 1; i <= chain_count; i++) remove_rules[table] = remove_rules[table] "-X " chains[i] "\n"
+			if (mode == "delete" && remove_rules[table]) printf "%s\n%sCOMMIT\n", table, remove_rules[table]
+			if (saved) print
+			chain_count = saved = 0
 		}
 	') || return 1
-	[ -z "$batch" ] || printf '%s\n' "$batch" | "${ipt_bin}-restore" -w -n
+	[ -n "$batch" ] || return 0
+	if [ "$mode" = "save" ]; then
+		printf '%s\n' "$batch"
+		return
+	fi
+	if [ "$mode" = "restore" ]; then
+		printf '%s\n' "$batch" | "${ipt_bin}-restore" -w -n --test || return 1
+	fi
+	printf '%s\n' "$batch" | "${ipt_bin}-restore" -w -n
 }
 
 delete_ipset_batch() {
@@ -1520,15 +1576,17 @@ del_firewall_rule() {
 	local ipt_bin status=0
 	for ipt_bin in "$ipt" "$ip6t"; do
 		[ -n "$ipt_bin" ] || continue
-		if ! delete_iptables_batch "$ipt_bin" 2>/dev/null && ! delete_iptables_batch "$ipt_bin" 2>/dev/null; then
+		if ! iptables_batch "$ipt_bin" delete 2>/dev/null && ! iptables_batch "$ipt_bin" delete 2>/dev/null; then
 			status=1
 		fi
 	done
 
-	ip rule del fwmark ${FWMARK} 2>/dev/null
+	ip rule del fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999 2>/dev/null
+	ip rule del fwmark ${FWMARK}/0xffffffff table 999 priority 999 2>/dev/null # Legacy unmasked rule
 	ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
 
-	ip -6 rule del fwmark ${FWMARK} 2>/dev/null
+	ip -6 rule del fwmark ${FWMARK}/${FWMARK_MASK} table 999 priority 999 2>/dev/null
+	ip -6 rule del fwmark ${FWMARK}/0xffffffff table 999 priority 999 2>/dev/null # Legacy unmasked rule
 	ip -6 route del local ::/0 dev lo table 999 2>/dev/null
 
 	if ! delete_ipset_batch "$1" 2>/dev/null && ! delete_ipset_batch "$1" 2>/dev/null; then
@@ -1543,79 +1601,30 @@ flush_include() {
 }
 
 gen_include() {
+	local ipt_bin rules rules4 rules6
+	if [ -n "$ipt" ]; then
+		rules4=$(iptables_batch "$ipt" save) || return 1
+	fi
+	if [ -n "$ip6t" ]; then
+		rules6=$(iptables_batch "$ip6t" save) || return 1
+	fi
 	flush_include
-	extract_rules() {
-		local _ipt="${ipt}"
-		[ "$1" = "6" ] && _ipt="${ip6t}"
-		[ -z "${_ipt}" ] && return
-
-		echo "*$2"
-		${_ipt}-save -t $2 | grep "PSW" | grep -v "PSW_DIRECT" | grep -v "\-j PSW$" | grep -v "mangle\-OUTPUT\-PSW" | grep -v "\-m socket .*\-j PSW_DIVERT$" | sed -e "s/^-A \(OUTPUT\|PREROUTING\|FORWARD\)/-I \1 1/"
-		echo 'COMMIT'
-	}
-	local __ipt=""
-	[ -n "${ipt}" ] && {
-		__ipt=$(cat <<- EOF
-
-			${MY_PATH} update_lan_sets
-			${MY_PATH} update_wan_sets
-
-			mangle_output_psw='$(${ipt}-save -t mangle | grep "PSW" | grep "mangle\-OUTPUT\-PSW" | sed "s#-A OUTPUT ##g")'
-			$ipt-save -c | grep -v "PSW" | $ipt-restore -w -c || return 1
-			$ipt-restore -w -n <<-EOT || return 1
-			$(extract_rules 4 nat)
-			$(extract_rules 4 mangle)
-			$(extract_rules 4 filter)
+	for ipt_bin in "$ipt" "$ip6t"; do
+		[ -n "$ipt_bin" ] || continue
+		rules="$rules4"
+		[ "$ipt_bin" = "$ip6t" ] && rules="$rules6"
+		[ -n "$rules" ] || continue
+		[ "$ipt_bin" = "$ipt" ] && {
+			echo "${MY_PATH} update_lan_sets"
+			echo "${MY_PATH} update_wan_sets"
+		}
+		cat <<-EOF
+			${MY_PATH} restore_iptables "$ipt_bin" <<-'EOT' || return 1
+			$rules
 			EOT
-
-			printf '%s\n' "\${mangle_output_psw}" | while read -r line; do
-				[ -n "\${line}" ] || continue
-				\$(${MY_PATH} insert_rule_before "$ipt_m" "OUTPUT" "mwan3" "\${line}")
-			done
-			$ipt_n -I OUTPUT $(comment "PSW_DIRECT") -m owner --gid-owner $DIRECT_GID -j RETURN
-			$ipt_m -I OUTPUT $(comment "PSW_DIRECT") -m owner --gid-owner $DIRECT_GID -j RETURN
-
-			[ "$accept_icmp" = "1" ] && \$(${MY_PATH} insert_rule_after "$ipt_n" "PREROUTING" "prerouting_rule" "-p icmp -j PSW")
-			[ -z "${is_tproxy}" ] && \$(${MY_PATH} insert_rule_after "$ipt_n" "PREROUTING" "prerouting_rule" "-p tcp -j PSW")
-
-			\$(${MY_PATH} insert_rule_before "$ipt_m" "PREROUTING" "mwan3" "-j PSW")
-			\$(${MY_PATH} insert_rule_before "$ipt_m" "PREROUTING" "PSW" "-p tcp -m socket --transparent -j PSW_DIVERT")
 		EOF
-		)
-	}
-	local __ip6t=""
-	[ -n "${ip6t}" ] && {
-		__ip6t=$(cat <<- EOF
-			mangle_output_psw='$(${ip6t}-save -t mangle | grep "PSW" | grep "mangle\-OUTPUT\-PSW" | sed "s#-A OUTPUT ##g")'
-			$ip6t-save -c | grep -v "PSW" | $ip6t-restore -w -c || return 1
-			$ip6t-restore -w -n <<-EOT || return 1
-			$(extract_rules 6 nat)
-			$(extract_rules 6 mangle)
-			$(extract_rules 6 filter)
-			EOT
-
-			printf '%s\n' "\${mangle_output_psw}" | while read -r line; do
-				[ -n "\${line}" ] || continue
-				\$(${MY_PATH} insert_rule_before "$ip6t_m" "OUTPUT" "mwan3" "\${line}")
-			done
-			$ip6t_n -I OUTPUT $(comment "PSW_DIRECT") -m owner --gid-owner $DIRECT_GID -j RETURN
-			$ip6t_m -I OUTPUT $(comment "PSW_DIRECT") -m owner --gid-owner $DIRECT_GID -j RETURN
-
-			[ "$accept_icmpv6" = "1" ] && $ip6t_n -A PREROUTING -p ipv6-icmp -j PSW
-
-			\$(${MY_PATH} insert_rule_before "$ip6t_m" "PREROUTING" "mwan3" "-j PSW")
-			\$(${MY_PATH} insert_rule_before "$ip6t_m" "PREROUTING" "PSW" "-p tcp -m socket --transparent -j PSW_DIVERT")
-		EOF
-		)
-	}
-	cat <<-EOF >> $FWI
-		${__ipt}
-
-		${__ip6t}
-
-		return 0
-	EOF
-	return 0
+	done >> "$FWI"
+	echo 'return 0' >> "$FWI"
 }
 
 get_ipt_bin() {
@@ -1654,6 +1663,9 @@ stop() {
 arg1=$1
 shift
 case $arg1 in
+restore_iptables)
+	iptables_batch "$1" restore
+	;;
 RULE_LAST_INDEX)
 	RULE_LAST_INDEX "$@"
 	;;
