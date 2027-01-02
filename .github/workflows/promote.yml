@@ -114,6 +114,40 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: 编译通过，合并临时分支到 main
+        if: steps.verify.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # 只有 sync/ 开头的临时分支才合并；main 上的构建无需合并
+          case "${BRANCH}" in
+            sync/*) ;;
+            *) echo "来源分支为 ${BRANCH}，无需合并"; exit 0 ;;
+          esac
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main
+          git checkout -B main origin/main
+          git merge --no-ff "origin/${BRANCH}" -m "chore: 合并已验证的同步结果 ${BRANCH}"
+          git push origin main
+          echo "已合并 ${BRANCH} 到 main"
+
+      - name: 删除已合并的临时分支
+        if: steps.verify.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          case "${BRANCH}" in
+            sync/*) gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${BRANCH}" 2>/dev/null || true ;;
+            *) echo "无需清理" ;;
+          esac
+
       - name: 通过验证，转为正式版
         if: steps.verify.outputs.ok == 'true'
         env:
@@ -135,6 +169,21 @@ jobs:
           printf '%s\n%s\n' "$old" "$(cat notes-addendum.md)" > merged.md
           gh release edit "${TAG}" --notes-file merged.md
           echo "已转为正式版：${TAG}"
+
+      - name: 验证失败，丢弃临时分支
+        if: steps.verify.outputs.ok == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          case "${BRANCH}" in
+            sync/*)
+              gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${BRANCH}" 2>/dev/null || true
+              echo "验证未通过，已丢弃临时分支 ${BRANCH}，main 保持不变"
+              ;;
+            *) echo "无需清理分支" ;;
+          esac
 
       - name: 未通过验证，保持预发布
         if: steps.verify.outputs.ok == 'false'
